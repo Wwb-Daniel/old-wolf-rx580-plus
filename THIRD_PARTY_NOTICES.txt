@@ -1,0 +1,69 @@
+THIRD-PARTY SOFTWARE NOTICES AND LICENSES
+=========================================
+
+This package ("Old Wolf RX580+") builds upon open-source projects and includes
+redistributable runtime libraries in the Portable Release ZIP.
+No game files, assets, or copyrighted title data are included.
+
+--------------------------------------------------------------------------------
+1. VIctory, Old Wolf (victory-rx580) & Community Patches
+--------------------------------------------------------------------------------
+- Upstream VIctory: Marvisak and contributors
+  https://github.com/Marvisak/VIctory
+- Simo's fork (SimLauncher / RX 580 base): Simo (@Nharzallah)
+  https://x.com/Nharzallah
+- Old Wolf RX 580 branch, launcher settings, mod menu & skip lists:
+  https://github.com/bymsec/victory-rx580
+- Quality patch ideas/addresses: ToLIManl/VIctory-Hydra (engine.rs)
+- Additional ported optimizations from the PortWatch Lab community:
+  * MiniVI (#415 / #414 / #412) & ReVIctory (D3D12 barrier folding, ExecuteCommandLists
+    split skipping, ALLOW_TEARING swap chain, Win10 EcoQoS, Wave32->Wave64 discard fix)
+  * monte-alt/vesper (Beta 3A.3 two-tier 4 MiB / 16 MiB texture pool)
+  * VIctory-xmem (exact pipeline NameGate & Wave64 lane fix)
+  * VIctory-LITE (pre-compilation VICTORY_SKIP_PIPELINES)
+- License: GNU General Public License v3.0 or later (GPL-3.0-or-later).
+  Full license text is included in the LICENSE file next to this notice.
+
+--------------------------------------------------------------------------------
+2. Microsoft DirectX 12 Agility SDK (D3D12Core.dll)
+--------------------------------------------------------------------------------
+- File (Portable Release): runtime\simo\D3D12\D3D12Core.dll
+- Package: Microsoft.Direct3D.D3D12 (DirectX 12 Agility SDK)
+- Source / License info:
+  https://www.nuget.org/packages/Microsoft.Direct3D.D3D12
+  https://devblogs.microsoft.com/directx/gettingstarted-dx12agility/
+- Copyright (c) Microsoft Corporation. All rights reserved.
+- Redistributed as an application-local Direct3D 12 runtime binary per Microsoft's
+  DirectX 12 Agility SDK license terms. Debug layers (d3d12SDKLayers.dll) are not
+  included in this package.
+
+--------------------------------------------------------------------------------
+3. AMD FidelityFX SDK
+--------------------------------------------------------------------------------
+- Files (Portable Release):
+  runtime\fidelityfx\amd_fidelityfx_upscaler_dx12.dll
+  runtime\fidelityfx\amd_fidelityfx_framegeneration_dx12.dll
+- Source / License info:
+  https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK
+  https://gpuopen.com/amd-fidelityfx-sdk/
+- Copyright (c) Advanced Micro Devices, Inc. All rights reserved.
+- Provided under the MIT License and applicable AMD FidelityFX SDK binary
+  redistribution terms.
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.

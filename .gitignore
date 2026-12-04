@@ -1,0 +1,8 @@
+target/
+dist/
+runtime/
+run/
+config.json
+build.log
+rx580/modmenu/bin/
+rx580/modmenu/obj/
