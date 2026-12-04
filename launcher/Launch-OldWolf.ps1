@@ -25,8 +25,8 @@ param(
     [ValidateSet('', '1920x1080', '1664x936', '1280x720')]
     [string]$Output = '',
     [string]$RenderScale = '',
-    [ValidateSet('1', '2')]
-    [string]$Relay = '2',
+    [ValidateSet('', '0', '1', '2')]
+    [string]$Relay = '',
     [int]$TexMax = 0,
     [int]$Aniso = 0,
     [string]$Sharpen = '',
@@ -303,8 +303,14 @@ $poolStaging = if ($isLowVram) { '1' } elseif ($isHighRam) { '2' } else { '1' }
 $ripeBlocks  = if ($isLowVram) { '1' } else { '2' }
 $vramMargin  = if ($isLowVram) { '128' } else { '512' }
 $cardTargets = if ($isLowVram) { '128' } elseif ($pTexMax -ge 2048) { '512' } else { '256' }
-$meshBatch   = if ($isLowVram) { '4' } else { '8' }
+$meshBatch   = if ($isLowVram) { '1' } else { '8' }
 $meshSlotMb  = if ($isLowVram) { '16' } else { '32' }
+$relayVal    = if ($Relay -ne '') { $Relay } elseif ($isLowVram) { '0' } else { '2' }
+$joinParts   = if ($isLowVram) { '1' } else { '16' }
+$cardSteps   = if ($isLowVram) { '1' } else { '2' }
+$indBatch    = if ($isLowVram) { '0' } else { '2' }
+$lateWait    = if ($isLowVram) { '16' } else { '192' }
+$safeFlag    = if ($isLowVram) { '0' } else { '1' }
 $tearingVal  = if ($isLowVram) { '0' } else { '1' }
 $procPrio    = if ($isHighRam) { 'above_normal' } else { 'normal' }
 
@@ -373,23 +379,23 @@ $settings = @{
     SKIP_CLEAR               = '1'
     SKIP_MOVIES              = '1'
     PROCESS_PRIORITY         = $procPrio
-    # Parches PortWatch Lab activos (MiniVI #415/#414 + Vesper Pool 2 niveles)
-    JOIN_BARRIERS            = '1'
-    JOIN_BARRIERS_MORE       = '1'
+    # Parches PortWatch Lab activos (desactivados en modo iGPU anti-TDR para evitar 0x887A0006)
+    JOIN_BARRIERS            = $safeFlag
+    JOIN_BARRIERS_MORE       = $safeFlag
     SWAPCHAIN_BUFFERS        = '2'
     TEARING                  = $tearingVal
     # Anti-thrash memoria (sin eviccion agresiva de ventanas)
     STAGING_LIMITS           = '1'
     WINDOW_REUSE             = '1'
     # FPS Wave v0.2.9.1 seguro para drivers AMD/NVIDIA
-    FPS_WAVE                 = '1'
+    FPS_WAVE                 = $safeFlag
     VIEWS_FAST_KEY           = '0'
     DESC_COPY_BATCH          = '0'
     # Barreras anti-hang/corrupcion (esenciales en AMD Polaris/Vega, seguras en otras GPUs)
     COPY_DEST_FIX            = '1'
     CARD_STEPS_SRV           = '1'
     MESH_BATCH_SYNC          = '1'
-    LATE_WAIT_LISTS          = '192'
+    LATE_WAIT_LISTS          = $lateWait
     # Pool de texturas 2 niveles de Vesper (adaptado a 8GB o 2-4GB/iGPU)
     RESIDENCY                = '1'
     RESIDENCY_LIMITED        = '1'
@@ -409,20 +415,20 @@ $settings = @{
     BAKE_TEXTURES_MS         = '8000'
     TEXTURE_NO_WAIT          = '1'
     ALLOCATOR_POOL           = '1'
-    # Submission turbo
-    RELAY                    = $Relay
-    CARD_STEPS               = '2'
-    FILL_TITLE               = '1'
-    WIDE_BACK                = '1'
-    CARD_REHASH_RUNS         = '1'
-    JOIN_COPIES              = '1'
-    INDIRECT_WINDOW          = '1'
-    RELAY_COPY               = '1'
-    PLACED_ORDER             = '1'
-    INDIRECT_BATCH           = '2'
+    # Submission (modo sincrono anti-TDR en iGPU, turbo en GPU dedicada)
+    RELAY                    = $relayVal
+    CARD_STEPS               = $cardSteps
+    FILL_TITLE               = $safeFlag
+    WIDE_BACK                = $safeFlag
+    CARD_REHASH_RUNS         = $safeFlag
+    JOIN_COPIES              = $safeFlag
+    INDIRECT_WINDOW          = $safeFlag
+    RELAY_COPY               = $safeFlag
+    PLACED_ORDER             = $safeFlag
+    INDIRECT_BATCH           = $indBatch
     MESH_BATCH               = $meshBatch
     MESH_SLOT_MB             = $meshSlotMb
-    JOIN_PARTS               = '16'
+    JOIN_PARTS               = $joinParts
     CARD_AWAKE               = '0'
     # Hilos adaptados al CPU del usuario
     MAP_THREADS              = '1'
@@ -545,7 +551,7 @@ if ((-not $WithMenu) -or (-not (Test-Path -LiteralPath $skipFile))) {
             }
         }
     }
-    $lines.Add('@fps_wave=1')
+    $lines.Add("@fps_wave=$safeFlag")
     $lines.Add('@views_fast_key=0')
     $lines.Add('@desc_copy_batch=0')
     $lines.Add($(if ($Mute) { '@audio=0' } else { '@audio=1' }))
