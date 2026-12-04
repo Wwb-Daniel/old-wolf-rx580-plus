@@ -37,6 +37,7 @@ Elige el perfil que quieras probar haciendo doble clic:
 | **`Jugar-Balanceado-FG2x.cmd`** *(Recomendado)* | `1280×720` (`0.60` = `768×432`) | `1024 px` / `ANISO 8×` / `LOD 0.05` | **2× GRATIS** | **RX 580 / GPUs 8 GB VRAM / 16 GB RAM** (mejor balance fluidez + nitidez) |
 | **`Jugar-Calidad-FG3x.cmd`** | `1920×1080` (`0.67` = `1286×723`) | `2048 px` / `ANISO 8×` / `LOD 0.35` + Nubes + DOF + Fix Pelo Wave64 | **3× GRATIS** | Máxima calidad visual + suavidad 3× (en AMD recompila shaders la 1.ª vez por el fix Wave64 del pelo) |
 | **`Jugar-MaxFPS-FG2x.cmd`** | `1280×720` (`0.50` = `640×360`) | `1024 px` / `ANISO 4×` / `LOD 0.05` | **2× GRATIS** | GPUs más antiguas / portátiles / exprimir el máximo FPS |
+| **`Jugar-iGPU-2GB.cmd`** | `1280×720` (`0.50` = `640×360`) | `512 px` / `ANISO 4×` / `LOD 0.05` + `SAFE_TEXTURE_SHOW` + L0 Spill | **OFF** *(evita pantalla negra)* | **Gráficas integradas (Ryzen 5600G/5700G Vega 8) y GPUs de 2–4 GB VRAM** |
 | **`Jugar-Nativo-SinFG.cmd`** | `1920×1080` (`0.67`) | `2048 px` / `ANISO 8×` / `LOD 0.35` | **OFF (Nativo)** | GPUs potentes (**RX 6600+ / RTX 3060+**) o medir FPS nativos reales |
 
 > **Controles útiles dentro del juego:**
@@ -126,7 +127,8 @@ cargo build --release --locked -p victory
 | El juego se cierra al cargar o al correr rápido (16 GB RAM) | Cierra navegador/apps pesadas y verifica que Windows tenga el **Archivo de paginación** en *Administrado por el sistema* en un SSD con 25+ GB libres. |
 | Primeros minutos a 3–6 FPS o pelo/objetos tardando en aparecer | Normal mientras compila shaders/PSOs por primera vez. Ejecuta `2_Preparar-Shaders.cmd` una sola vez para acelerarlo mucho. |
 | Artefactos raros en el pelo en AMD | Usa `Jugar-Calidad-FG3x.cmd` (ya trae `-Wave64Fix` activado) o lanza `Jugar-Balanceado-FG2x.cmd -Wave64Fix`. |
-| Pantalla negra / Driver timeout | Reinicia el juego; si persiste en GPUs muy antiguas, prueba `Jugar-MaxFPS-FG2x.cmd` o desactiva Frame Gen con `-Fg 0`. |
+| Pantalla negra en gráfica integrada (Ryzen 5600G/5700G) o 2–4 GB VRAM | Usa **`Jugar-iGPU-2GB.cmd`** (desactiva Frame Gen Same-GPU y `TEARING`, activa `SAFE_TEXTURE_SHOW`, texturas `512 px` y desborde L0 en RAM compartida). Además, sube el archivo de paginación de Windows en SSD a **32 GB** y, si tu BIOS lo permite, sube el *UMA Frame Buffer* a **4 GB**. |
+| Pantalla negra / Driver timeout | Reinicia el juego; si persiste en GPUs muy antiguas, prueba `Jugar-iGPU-2GB.cmd` o `Jugar-MaxFPS-FG2x.cmd -Fg 0`. |
 
 ---
 

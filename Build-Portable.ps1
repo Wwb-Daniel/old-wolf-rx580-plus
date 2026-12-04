@@ -68,6 +68,7 @@ $rootFiles = @(
     'Jugar-Balanceado-FG2x.cmd',
     'Jugar-Calidad-FG3x.cmd',
     'Jugar-MaxFPS-FG2x.cmd',
+    'Jugar-iGPU-2GB.cmd',
     'Jugar-Nativo-SinFG.cmd',
     'Verificar-PC.cmd',
     'README.md',

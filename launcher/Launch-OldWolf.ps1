@@ -8,6 +8,7 @@
     - balanceado : 1280x720 | Escala 0.60 | Tex 1024 | Frame Gen 2x | Recomendado (RX 580 / 8GB VRAM)
     - calidad    : 1920x1080| Escala 0.67 | Tex 2048 | Frame Gen 3x | LOD 0.35 + Nubes/DOF + Fix Pelo Wave64
     - maxfps     : 1280x720 | Escala 0.50 | Tex 1024 | Frame Gen 2x | Maximo rendimiento en GPUs antiguas
+    - igpu       : 1280x720 | Escala 0.50 | Tex 512  | FG OFF + L0  | Graficas integradas (5700G/5600G) y 2-4GB VRAM
     - nativo     : 1920x1080| Escala 0.67 | Tex 2048 | Frame Gen OFF| Benchmark / GPUs modernas (RX 6600+/RTX)
 
   Uso rapido:
@@ -18,7 +19,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('balanceado', 'calidad', 'maxfps', 'nativo')]
+    [ValidateSet('balanceado', 'calidad', 'maxfps', 'igpu', 'nativo')]
     [string]$Profile = 'balanceado',
     [string]$GameExe = '',
     [ValidateSet('', '1920x1080', '1664x936', '1280x720')]
@@ -236,7 +237,24 @@ switch ($Profile) {
         $pWave64      = $false
         $pDofOff      = $true
         $pKeepAlphaSh = $false
+        $pLowVram     = $false
         $pLabel       = 'MAX FPS + FRAME GEN 2x (GPUs antiguas)'
+    }
+    'igpu' {
+        $pOutput      = '1280x720'
+        $pScale       = '0.50'
+        $pTexMax      = 512
+        $pAniso       = 4
+        $pSharpen     = '0.70'
+        $pFg          = '0'
+        $pAmbient     = '0.12'
+        $pClouds      = $false
+        $pHighLod     = $false
+        $pWave64      = $false
+        $pDofOff      = $true
+        $pKeepAlphaSh = $false
+        $pLowVram     = $true
+        $pLabel       = 'MODO INTEGRADA / 2-4GB VRAM (Vega 8 / APU / L0 Spill)'
     }
     'nativo' {
         $pOutput      = '1920x1080'
@@ -267,18 +285,27 @@ if ($NoClouds)    { $pClouds  = $false }
 if ($Wave64Fix)   { $pWave64  = $true }
 if ($NoWave64Fix) { $pWave64  = $false }
 
-# 3. Auto-tuning segun RAM y CPU del equipo
+# 3. Auto-tuning segun RAM, VRAM y CPU del equipo
 $isHighRam = ($hw.RamGb -ge 24.0)
-$l0MaxMb = if ($isHighRam) {
+$isLowVram = ($Profile -eq 'igpu')
+$l0MaxMb = if ($isLowVram) {
+    if ($isHighRam) { '5120' } else { '3584' }
+} elseif ($isHighRam) {
     '4096'
 } elseif ($pTexMax -ge 2048) {
     '2560'
 } else {
     '2048'
 }
-$poolSpare   = if ($isHighRam) { '4' } else { '2' }
-$poolStaging = if ($isHighRam) { '2' } else { '1' }
-$cardTargets = if ($pTexMax -ge 2048) { '512' } else { '256' }
+$poolBlockMb = if ($isLowVram) { '8' } else { '16' }
+$poolSpare   = if ($isLowVram) { '1' } elseif ($isHighRam) { '4' } else { '2' }
+$poolStaging = if ($isLowVram) { '1' } elseif ($isHighRam) { '2' } else { '1' }
+$ripeBlocks  = if ($isLowVram) { '1' } else { '2' }
+$vramMargin  = if ($isLowVram) { '128' } else { '512' }
+$cardTargets = if ($isLowVram) { '128' } elseif ($pTexMax -ge 2048) { '512' } else { '256' }
+$meshBatch   = if ($isLowVram) { '4' } else { '8' }
+$meshSlotMb  = if ($isLowVram) { '16' } else { '32' }
+$tearingVal  = if ($isLowVram) { '0' } else { '1' }
 $procPrio    = if ($isHighRam) { 'above_normal' } else { 'normal' }
 
 $thinThreads = [math]::Max(2, [math]::Min(6, [math]::Floor($hw.LogicalCores / 3)))
@@ -350,7 +377,7 @@ $settings = @{
     JOIN_BARRIERS            = '1'
     JOIN_BARRIERS_MORE       = '1'
     SWAPCHAIN_BUFFERS        = '2'
-    TEARING                  = '1'
+    TEARING                  = $tearingVal
     # Anti-thrash memoria (sin eviccion agresiva de ventanas)
     STAGING_LIMITS           = '1'
     WINDOW_REUSE             = '1'
@@ -358,24 +385,24 @@ $settings = @{
     FPS_WAVE                 = '1'
     VIEWS_FAST_KEY           = '0'
     DESC_COPY_BATCH          = '0'
-    # Barreras anti-hang/corrupcion (esenciales en AMD Polaris, seguras en otras GPUs)
+    # Barreras anti-hang/corrupcion (esenciales en AMD Polaris/Vega, seguras en otras GPUs)
     COPY_DEST_FIX            = '1'
     CARD_STEPS_SRV           = '1'
     MESH_BATCH_SYNC          = '1'
     LATE_WAIT_LISTS          = '192'
-    # Pool de texturas 2 niveles de Vesper (4 MiB small + 16 MiB large)
+    # Pool de texturas 2 niveles de Vesper (adaptado a 8GB o 2-4GB/iGPU)
     RESIDENCY                = '1'
     RESIDENCY_LIMITED        = '1'
     LEVELS_ON_DEMAND         = '0'
     TEXTURE_POOL             = '1'
-    POOL_BLOCK_MB            = '16'
+    POOL_BLOCK_MB            = $poolBlockMb
     POOL_SPARE_BLOCKS        = $poolSpare
     POOL_STAGING_BLOCKS      = $poolStaging
-    RIPE_BLOCKS              = '2'
+    RIPE_BLOCKS              = $ripeBlocks
     TEXTURE_KEEP             = '2'
     TEXTURE_OVERFLOW_L0      = '1'
     L0_MAX_MB                = $l0MaxMb
-    VRAM_MARGIN_MB           = '512'
+    VRAM_MARGIN_MB           = $vramMargin
     CARD_ROOM_FOR_TARGETS_MB = $cardTargets
     CARD_ROOM_FOR_BUFFERS    = '0'
     CARD_BUFFERS_MIN_MB      = '1'
@@ -393,8 +420,8 @@ $settings = @{
     RELAY_COPY               = '1'
     PLACED_ORDER             = '1'
     INDIRECT_BATCH           = '2'
-    MESH_BATCH               = '8'
-    MESH_SLOT_MB             = '32'
+    MESH_BATCH               = $meshBatch
+    MESH_SLOT_MB             = $meshSlotMb
     JOIN_PARTS               = '16'
     CARD_AWAKE               = '0'
     # Hilos adaptados al CPU del usuario
@@ -406,6 +433,9 @@ $settings = @{
     PIPELINE_BOOK            = '1'
 }
 
+if ($isLowVram) {
+    $settings['SAFE_TEXTURE_SHOW'] = '1'
+}
 if ($pTexMax -gt 1) {
     $settings['TEXTURE_MAX'] = "$pTexMax"
 }
