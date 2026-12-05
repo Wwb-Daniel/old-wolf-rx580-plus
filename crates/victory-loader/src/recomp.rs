@@ -208,11 +208,15 @@ impl Config {
         cfg
     }
 
-    /// Reads `VICTORY_RECOMP` and per-subsystem overrides from the process environment.
+    /// Reads `VICTORY_RECOMP` (default `"2"`: all 33 functions + Mode 2
+    /// readback skip; set `VICTORY_RECOMP=0` to disable or `=1` for
+    /// conservative readback) and per-subsystem overrides from the process
+    /// environment.
     pub fn from_env() -> Self {
         let get = |k: &str| std::env::var(k).ok();
+        let master = get("VICTORY_RECOMP");
         Self::parse(
-            get("VICTORY_RECOMP").as_deref(),
+            master.as_deref().or(Some("2")),
             get("VICTORY_RECOMP_TABLES").as_deref(),
             get("VICTORY_RECOMP_RING").as_deref(),
             get("VICTORY_RECOMP_READBACK").as_deref(),
@@ -653,7 +657,7 @@ pub unsafe fn apply_with_config(
         let replaced = unsafe { render::apply(base, size, &mut pool) };
         applied.render_replaced = replaced;
         if replaced > 0 {
-            println!("surgical recomp [render]: {replaced} of 8 render-thread binding/clear/indirect functions replaced in Rust");
+            println!("surgical recomp [render]: {replaced} of 11 render-thread binding/clear/indirect functions replaced in Rust");
             tracing::info!(replaced, "surgical recomp [render]: active");
         }
     }
@@ -894,6 +898,9 @@ mod tests {
             ("vic_BindDrawVertexStreams", render::BIND_DRAW_VERTEX_STREAMS_RVA, render::BIND_DRAW_VERTEX_STREAMS_PROLOGUE),
             ("vic_IndirectDrawDispatch", render::INDIRECT_DRAW_DISPATCH_RVA, render::INDIRECT_DRAW_DISPATCH_PROLOGUE),
             ("vic_IndirectDrawOffset", render::INDIRECT_DRAW_OFFSET_RVA, render::INDIRECT_DRAW_OFFSET_PROLOGUE),
+            ("vic_SetConstantBufferDesc", render::SET_CBV_DESC_RVA, render::SET_CBV_DESC_PROLOGUE),
+            ("vic_SetTlsRenderFlag", render::SET_TLS_RENDER_FLAG_RVA, render::SET_TLS_RENDER_FLAG_PROLOGUE),
+            ("vic_SetTlsRenderContext", render::SET_TLS_RENDER_CTX_RVA, render::SET_TLS_RENDER_CTX_PROLOGUE),
             ("vic_LookupShaderParamSet", lookup::LOOKUP_SHADER_PARAM_RVA, lookup::LOOKUP_SHADER_PARAM_PROLOGUE),
             ("vic_OpenHashLookupU32", lookup::OPEN_HASH_LOOKUP_U32_RVA, lookup::OPEN_HASH_LOOKUP_U32_PROLOGUE),
             ("vic_AllocLcmBump", alloc::ALLOC_LCM_BUMP_RVA, alloc::ALLOC_LCM_BUMP_PROLOGUE),
