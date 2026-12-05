@@ -103,6 +103,9 @@ pub fn run(
 
     if execute {
         check_cpu_features()?;
+        // Before anything else lands below 4 GiB: room for the title's
+        // 32-bit graphics heap (`VICTORY_LOW_WINDOW_MB`).
+        victory_hle::modules::xmem::reserve_low_window();
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
@@ -136,6 +139,21 @@ pub fn run(
         let cache = cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()))?;
         victory_loader::load(&prepared, &cache)?
     } else {
+        // When VICTORY_UPSCALER=7 (FidelityFX) is selected with VICTORY_FIDELITYFX_DIR set,
+        // load the native PC FidelityFX upscaler (FSR 3.1.6 on RX 580, FSR 4.1.2 on RDNA4)
+        // for any resolution (720p/936p/1080p) without requiring Series X 4K mode.
+        if victory_loader::resolution::asked_upscaler() == Some(7)
+            && let Some(dir) = cfg.fidelityfx_dir.as_deref()
+        {
+            match victory_hle::modules::fidelityfx::use_host_dir(dir) {
+                Ok(()) => {}
+                Err(err) => tracing::warn!(
+                    folder = %dir.display(),
+                    error = %err,
+                    "FidelityFX native PC upscaler unavailable; falling back to console DLL"
+                ),
+            }
+        }
         victory_loader::load(&prepared, &images)?
     };
     // The program is mapped from the copy `load` wrote: the file's bytes

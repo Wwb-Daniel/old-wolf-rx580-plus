@@ -89,6 +89,12 @@ pub(crate) fn read_live(text: &str) {
     LIVE_SHARPEN.store(v.to_bits(), std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Live sharpening override applied by the real-time quality agent (`director.rs`).
+pub(crate) fn set_live_sharpen(v: f32) {
+    let clamped = if v.is_finite() { v.clamp(0.0, 3.0) } else { f32::NAN };
+    LIVE_SHARPEN.store(clamped.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Optional 9-tap AMD FidelityFX CAS sharpening (`VICTORY_SHARPEN`, e.g. `0.95`;
 /// `0` / unset disables; `@sharpen=` in the skip file overrides it live).
 fn sharpen_constant() -> u32 {

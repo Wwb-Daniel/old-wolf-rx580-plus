@@ -1387,6 +1387,13 @@ pub(crate) fn read_live_max(text: &str) {
     LIVE_MAX.store(given, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Live texture cap override applied by the real-time quality agent (`director.rs`).
+#[cfg(windows)]
+pub(crate) fn set_live_max(px: u32) {
+    let clamped = if px == 1 || (64..=8192).contains(&px) { px } else { 0 };
+    LIVE_MAX.store(clamped, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// How many of its largest levels the host copy of a texture described by
 /// `desc` leaves out (`VICTORY_TEXTURE_DROP_MIPS=N`, at most 4; `0`, the
 /// default, leaves out none). Ported from `cool_fox` PR #153 (`f1150511`,
@@ -3828,14 +3835,9 @@ fn placed_textures_map() -> &'static std::sync::RwLock<PlacedTextureMap> {
     MAP.get_or_init(|| std::sync::RwLock::new(PlacedTextureMap::default()))
 }
 
-#[cfg(windows)]
-fn views_fast_key_on() -> bool {
-    crate::live_off!(crate::switch::LiveFlag::ViewsFastKey, "VICTORY_VIEWS_FAST_KEY")
-}
-
 /// The placed textures asked for with filler words set, as asked
 /// (address and description): for [`PLACED_TWINS`].
-#[cfg(windows)]
+#[cfg(all(windows, feature = "diagnostics"))]
 static PLACED_RAW: std::sync::Mutex<std::collections::BTreeSet<(u64, [u32; 14])>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
@@ -3935,11 +3937,11 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         key[13] = 0;
     }
     let desc = &key;
-    // Fast read-lock O(1) hit path under `@views_fast_key=1`: avoids exclusive
-    // lock contention and release-unused `PLACED_RAW` BTreeSet churn on every
-    // placed-texture lookup once created (Hydra PR #23).
+    // Fast read-lock O(1) hit path in non-diagnostics builds: avoids exclusive
+    // write-lock contention and release-unused `PLACED_RAW` BTreeSet churn on
+    // every placed-texture lookup once created, even when `VIEWS_FAST_KEY=0`.
     #[cfg(not(feature = "diagnostics"))]
-    if views_fast_key_on() {
+    {
         let map = placed_textures_map().read().unwrap_or_else(|e| e.into_inner());
         if let Some(&r) = map.get(&(address, *desc)) {
             return Some(r as This);
@@ -3948,6 +3950,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut map = placed_textures_map().write().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`).
+    #[cfg(feature = "diagnostics")]
     if raw != key {
         let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
         if seen.insert((address, raw)) {
@@ -3962,6 +3965,8 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
             }
         }
     }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = raw;
     if let Some(&r) = map.get(&(address, *desc)) {
         return Some(r as This);
     }

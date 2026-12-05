@@ -135,7 +135,16 @@ unsafe impl Send for Staging {}
 // SAFETY: as above.
 unsafe impl Sync for Staging {}
 
-static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
+const STAGING_SHARDS: usize = 64;
+
+static STAGING: [std::sync::RwLock<Option<HashMap<usize, Arc<Staging>>>>; STAGING_SHARDS] =
+    [const { std::sync::RwLock::new(None) }; STAGING_SHARDS];
+
+/// The shard of [`STAGING`] that holds `resource` (a heap address).
+#[inline]
+fn staging_shard(resource: usize) -> &'static std::sync::RwLock<Option<HashMap<usize, Arc<Staging>>>> {
+    &STAGING[((resource >> 4) ^ (resource >> 12)) % STAGING_SHARDS]
+}
 
 /// The buffer a texture the host writes is copied through into the texture
 /// of a view the title placed in its memory in another format
@@ -469,14 +478,16 @@ pub(crate) fn ram_census_stats() -> (u64, u64, u64, u64, u64) {
     let staged_bytes = STAGED[1].load(Relaxed);
     let mut idle_count = 0u64;
     let mut idle_bytes = 0u64;
-    if let Ok(guard) = STAGING.try_lock()
-        && let Some(map) = guard.as_ref()
-    {
-        for s in map.values() {
-            let used = s.used.load(Relaxed);
-            if s.uploaded.load(Relaxed) && crate::host::long_ago(used, 10_000, 60) {
-                idle_count += 1;
-                idle_bytes += s.bytes;
+    for shard in &STAGING {
+        if let Ok(guard) = shard.try_read()
+            && let Some(map) = guard.as_ref()
+        {
+            for s in map.values() {
+                let used = s.used.load(Relaxed);
+                if s.uploaded.load(Relaxed) && crate::host::long_ago(used, 10_000, 60) {
+                    idle_count += 1;
+                    idle_bytes += s.bytes;
+                }
             }
         }
     }
@@ -529,11 +540,14 @@ impl Drop for Staging {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 3] {
     use std::sync::atomic::Ordering::Relaxed;
-    let kept = STAGING
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map_or(0, |map| map.len() as u64);
+    let mut kept = 0u64;
+    for shard in &STAGING {
+        kept += shard
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(0, |map| map.len() as u64);
+    }
     [STAGED[0].load(Relaxed), STAGED[1].load(Relaxed), kept]
 }
 
@@ -557,43 +571,91 @@ pub(crate) fn let_go() -> [u64; 2] {
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(map) = map.as_mut() else {
-        return;
-    };
-    if map.is_empty() {
-        return;
-    }
+    const PRESSURED_CAP_BYTES: u64 = 64 << 20;
     let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
     // A list that recorded an upload or a check holds the staging until it
     // is reset: one only the table holds is named by no list, recorded or
     // running.
     let (mut went, mut bytes) = (0u64, 0u64);
-    map.retain(|_, s| {
-        let keep = Arc::strong_count(s) > 1
-            || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES);
-        if !keep {
-            LET_GO[0].fetch_add(1, Relaxed);
-            LET_GO[1].fetch_add(s.bytes, Relaxed);
-            went += 1;
-            bytes += s.bytes;
+    let pressured = crate::residency::pressured();
+    let mut total = 0u64;
+    let mut candidates: Vec<(u64, u64, usize)> = Vec::new();
+    for shard in &STAGING {
+        let mut guard = shard.write().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = guard.as_mut() else {
+            continue;
+        };
+        if map.is_empty() {
+            continue;
         }
-        keep
-    });
+        map.retain(|_, s| {
+            let keep = Arc::strong_count(s) > 1
+                || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES);
+            if !keep {
+                LET_GO[0].fetch_add(1, Relaxed);
+                LET_GO[1].fetch_add(s.bytes, Relaxed);
+                went += 1;
+                bytes += s.bytes;
+            }
+            keep
+        });
+        if pressured {
+            for (&key, s) in map.iter() {
+                total += s.bytes;
+                if Arc::strong_count(s) == 1
+                    && crate::host::long_ago(s.used.load(Relaxed), 0, IDLE_FRAMES)
+                {
+                    candidates.push((s.used.load(Relaxed), s.bytes, key));
+                }
+            }
+        }
+    }
+    // Under host memory pressure, also trim oldest unheld staging buffers
+    // (at least `IDLE_FRAMES` frames idle) down to `PRESSURED_CAP_BYTES`.
+    if pressured && total > PRESSURED_CAP_BYTES {
+        candidates.sort_unstable_by_key(|&(used, _, _)| used);
+        for (_, sz, key) in candidates {
+            if total <= PRESSURED_CAP_BYTES {
+                break;
+            }
+            let mut guard = staging_shard(key).write().unwrap_or_else(|e| e.into_inner());
+            if let Some(map) = guard.as_mut()
+                && map.get(&key).is_some_and(|s| Arc::strong_count(s) == 1)
+                && map.remove(&key).is_some()
+            {
+                total = total.saturating_sub(sz);
+                LET_GO[0].fetch_add(1, Relaxed);
+                LET_GO[1].fetch_add(sz, Relaxed);
+                went += 1;
+                bytes += sz;
+            }
+        }
+    }
     if went > 0 {
         crate::host::trail(|| format!("sweep: {went} staging buffers of textures let go ({} KiB), held by no list", bytes >> 10));
     }
 }
 
 /// Textures the host GPU wrote by a copy or resolve: their contents are on
-/// the host, not in title memory, which stays as it was.
-static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+/// the host, not in title memory, which stays as it was. Sharded across 64
+/// `RwLock`s so render threads never contend on read checks.
+const HOST_WRITTEN_SHARDS: usize = 64;
+
+static HOST_WRITTEN: [std::sync::RwLock<Option<std::collections::HashSet<usize>>>; HOST_WRITTEN_SHARDS] =
+    [const { std::sync::RwLock::new(None) }; HOST_WRITTEN_SHARDS];
+
+/// The shard of [`HOST_WRITTEN`] that holds `resource` (a heap address).
+#[inline]
+fn host_written_shard(resource: usize) -> &'static std::sync::RwLock<Option<std::collections::HashSet<usize>>> {
+    &HOST_WRITTEN[((resource >> 4) ^ (resource >> 12)) % HOST_WRITTEN_SHARDS]
+}
 
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
+    let key = resource as usize;
     let new = {
-        let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-        set.get_or_insert_with(Default::default).insert(resource as usize)
+        let mut set = host_written_shard(key).write().unwrap_or_else(|e| e.into_inner());
+        set.get_or_insert_with(Default::default).insert(key)
     };
     // Diagnostics (run 177): where its title memory is, for placed views
     // the title reads that memory through ([`placed_in_host_written`]).
@@ -656,8 +718,8 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
 /// ([`host_written`]): its host copy cannot be made again from title
 /// memory.
 pub(crate) fn host_wrote(resource: usize) -> bool {
-    HOST_WRITTEN
-        .lock()
+    host_written_shard(resource)
+        .read()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .is_some_and(|set| set.contains(&resource))
@@ -665,14 +727,16 @@ pub(crate) fn host_wrote(resource: usize) -> bool {
 
 /// The title released a resource.
 pub(crate) fn forget(resource: usize) {
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = staging_shard(resource).write().unwrap_or_else(|e| e.into_inner());
     if let Some(map) = map.as_mut() {
         map.remove(&resource);
     }
-    let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    drop(map);
+    let mut set = host_written_shard(resource).write().unwrap_or_else(|e| e.into_inner());
     if let Some(set) = set.as_mut() {
         set.remove(&resource);
     }
+    drop(set);
     // Its memory may be given to other textures now (run 177: most of the
     // "HERO LEAD" lines were views in memory a released texture had held).
     HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
@@ -894,11 +958,7 @@ pub(crate) struct Digest(pub(crate) u128);
 /// what lies there is another texture's. (After victory-amd 4436f8f1.)
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let first = if crate::resource::held_only() { first } else { 0 };
-    let host_written = HOST_WRITTEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|set| set.contains(&(resource as usize)));
+    let host_written = host_wrote(resource as usize);
     // shortcut: a texture the host copied into keeps the host's contents
     // even if the title later writes its memory too.
     if host_written {
@@ -1727,16 +1787,18 @@ impl Staging {
 /// upload from it hold it until they have run); the next upload makes one
 /// anew.
 pub(crate) fn unstage(resource: This) {
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let key = resource as usize;
+    let mut map = staging_shard(key).write().unwrap_or_else(|e| e.into_inner());
     if let Some(map) = map.as_mut() {
-        map.remove(&(resource as usize));
+        map.remove(&key);
     }
 }
 
 /// Where a staged title texture's memory is: address and bytes.
 pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let (at, len) = map.as_ref()?.get(&(resource as usize))?.memory();
+    let key = resource as usize;
+    let map = staging_shard(key).read().unwrap_or_else(|e| e.into_inner());
+    let (at, len) = map.as_ref()?.get(&key)?.memory();
     Some((at as u64, len as u64))
 }
 
@@ -1778,17 +1840,19 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn staged_state(resource: This) -> Option<(bool, bool)> {
     use std::sync::atomic::Ordering::Relaxed;
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let staging = map.as_ref()?.get(&(resource as usize))?;
+    let key = resource as usize;
+    let map = staging_shard(key).read().unwrap_or_else(|e| e.into_inner());
+    let staging = map.as_ref()?.get(&key)?;
     Some((staging.uploaded.load(Relaxed), staging.dirty.load(Relaxed)))
 }
 
 /// The first level a title texture's staging buffer holds; `u32::MAX`
 /// without one.
 fn staged_from(resource: This) -> u32 {
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let key = resource as usize;
+    let map = staging_shard(key).read().unwrap_or_else(|e| e.into_inner());
     map.as_ref()
-        .and_then(|map| map.get(&(resource as usize)))
+        .and_then(|map| map.get(&key))
         .map_or(u32::MAX, |s| s.first)
 }
 
@@ -1837,17 +1901,19 @@ pub(crate) fn title_span(resource: This, first: u32) -> Option<(u64, u64)> {
 }
 
 pub(crate) fn is_staged(resource: This) -> bool {
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    map.as_ref().is_some_and(|map| map.contains_key(&(resource as usize)))
+    let key = resource as usize;
+    let map = staging_shard(key).read().unwrap_or_else(|e| e.into_inner());
+    map.as_ref().is_some_and(|map| map.contains_key(&key))
 }
 
 /// The bytes of a title texture's memory, and whether all of it is mapped,
 /// if the texture has been staged for upload.
 /// (Whether it is mapped is asked only if `ask`; else it counts as mapped.)
 pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
+    let key = resource as usize;
     let s = {
-        let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-        map.as_ref()?.get(&(resource as usize))?.clone()
+        let map = staging_shard(key).read().unwrap_or_else(|e| e.into_inner());
+        map.as_ref()?.get(&key)?.clone()
     };
     Some((s.read as u64, !ask || committed(s.memory, s.read)))
 }
@@ -2020,9 +2086,20 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     // Asked before the table is locked: the sweep lets go of a staging
     // buffer with its texture's host side locked, in that order.
     let on_demand = crate::resource::host_tiled(resource).is_some();
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let key = resource as usize;
+    if let Some(s) = staging_shard(key)
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|map| map.get(&key))
+        .filter(|s| s.first <= first.max(copy.base) && s.serial == copy.serial)
+        .cloned()
+    {
+        return Some(s);
+    }
+    let mut map = staging_shard(key).write().unwrap_or_else(|e| e.into_inner());
     let map = map.get_or_insert_with(HashMap::new);
-    if let Some(s) = map.get(&(resource as usize))
+    if let Some(s) = map.get(&key)
         && s.first <= first.max(copy.base)
         && s.serial == copy.serial
     {

@@ -490,10 +490,11 @@ fn the_titles_upscaler_runs_on_the_host() {
     eprintln!("provider {:#x} {:?}", provider.id, unsafe {
         std::ffi::CStr::from_ptr(provider.name)
     });
+    let ver_bytes = unsafe { std::ffi::CStr::from_ptr(provider.name) }.to_bytes();
     assert!(
-        unsafe { std::ffi::CStr::from_ptr(provider.name) }
-            .to_bytes()
-            .starts_with(b"4.1.2")
+        ver_bytes.starts_with(b"4.1.2") || ver_bytes.starts_with(b"3.1"),
+        "unexpected FSR provider: {:?}",
+        std::str::from_utf8(ver_bytes)
     );
     // Two frames: the first resets the history.
     for reset in [1, 0] {

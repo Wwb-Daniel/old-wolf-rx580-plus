@@ -806,7 +806,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> (Vec<(Arc<Shadow>, Vec<(usize, usize)>
 pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize, (usize, u32, u32))) -> usize {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut all: Vec<Arc<Shadow>> = buffers_read().values().filter_map(|e| e.shadow.clone()).collect();
-    all.extend(LOOSE.write().unwrap_or_else(|e| e.into_inner()).values().cloned());
+    all.extend(LOOSE.read().unwrap_or_else(|e| e.into_inner()).values().cloned());
     all.retain(|s| s.place.is_none() && s.watched.load(Ordering::Relaxed) == 1);
     all.sort_by_key(|s| s.id);
     let next = NEXT.load(Ordering::Relaxed);
@@ -1604,18 +1604,26 @@ fn snapshots_kept() -> usize {
     *MOST.get_or_init(|| std::env::var("VICTORY_SNAPSHOT_POOL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024))
 }
 
+fn snapshot_pool_cap_bytes() -> usize {
+    if crate::residency::limited_host_ram() {
+        64 << 20
+    } else {
+        512 << 20
+    }
+}
+
 /// Returns a snapshot buffer to the pool: at most [`snapshots_kept`] kept,
-/// the largest, and of those the largest one and the next ones up to `KEPT`
-/// bytes in all.
+/// the largest, and of those the largest one and the next ones up to the
+/// host-RAM-aware cap bytes in all.
 fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 512 << 20;
+    let cap = snapshot_pool_cap_bytes();
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
     let (mut kept, mut total) = (0, 0usize);
     for v in pool.iter().take(snapshots_kept()) {
         total = total.saturating_add(v.capacity());
-        if kept > 0 && total > KEPT {
+        if kept > 0 && total > cap {
             break;
         }
         kept += 1;
@@ -1623,6 +1631,32 @@ fn give_back(v: Vec<u8>) {
     // (Given back to the kernel without the lock: milliseconds.)
     let gone = pool.split_off(kept);
     drop(pool);
+    drop(gone);
+}
+
+/// Drops spare snapshot buffers under host memory pressure so system RAM
+/// returns to the OS immediately instead of waiting for future `give_back`.
+pub(crate) fn trim_snapshot_pool() {
+    let keep = if crate::residency::critical_commit() { 0 } else { 16 << 20 };
+    let gone = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.is_empty() {
+            return;
+        }
+        if keep == 0 {
+            std::mem::take(&mut *pool)
+        } else {
+            let (mut kept, mut total) = (0, 0usize);
+            for v in pool.iter() {
+                total = total.saturating_add(v.capacity());
+                if total > keep {
+                    break;
+                }
+                kept += 1;
+            }
+            pool.split_off(kept)
+        }
+    };
     drop(gone);
 }
 
@@ -3866,7 +3900,7 @@ static LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 #[cfg(feature = "diagnostics")]
 pub(crate) fn windows() -> [u64; 3] {
     let asked: u64 = {
-        let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         loose
             .values()
             .map(|s| {
@@ -3890,7 +3924,7 @@ pub(crate) fn windows() -> [u64; 3] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_use() -> [u64; 8] {
     let mut out = [0u64; 8];
-    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     for s in loose.values() {
         let copied = s.copied.lock().unwrap_or_else(|e| e.into_inner());
         let pages = copied.iter().filter(|&&at| at != 0).count() as u64;
@@ -3947,13 +3981,20 @@ fn parse_window_cap_bytes(v: Option<&str>) -> Option<u64> {
 }
 
 /// Optional hard LRU byte cap on live loose title-memory windows, in MiB
-/// (`VICTORY_WINDOW_CAP_MB=<MB>`; default OFF / `0`). Unlike `VICTORY_WINDOW_BUDGET_MB`,
+/// (`VICTORY_WINDOW_CAP_MB=<MB>`; defaults to `256` MiB on limited-RAM hosts
+/// when `VICTORY_RESIDENCY=1`, else OFF / `0`). Unlike `VICTORY_WINDOW_BUDGET_MB`,
 /// applies in ALL RAM bands (including Calm) and retires oldest unheld windows
 /// (at least `IDLE_FRAMES` frames idle, held by no list in flight and no descriptor
 /// slot) until total live unique window bytes fit under the cap.
 fn window_cap_bytes() -> Option<u64> {
     static BYTES: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    *BYTES.get_or_init(|| parse_window_cap_bytes(std::env::var("VICTORY_WINDOW_CAP_MB").ok().as_deref()))
+    *BYTES.get_or_init(|| {
+        match std::env::var("VICTORY_WINDOW_CAP_MB") {
+            Ok(v) => parse_window_cap_bytes(Some(&v)),
+            Err(_) if crate::residency::limited_host_ram() => Some(256 << 20),
+            Err(_) => None,
+        }
+    })
 }
 
 /// Whether overlapping loose title-memory windows reuse/alias existing covering
@@ -4037,7 +4078,10 @@ static WINDOW_BAND: std::sync::Mutex<crate::host::RamBand> =
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
     let budget = window_budget();
-    let cap = window_cap_bytes();
+    let mut cap = window_cap_bytes();
+    if crate::residency::pressured() {
+        cap = Some(cap.map_or(128 << 20, |c| c.min(128 << 20)));
+    }
     let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
     if let Some(over) = window_idle_ms() {
         idle_ms = idle_ms.min(over);
@@ -4178,7 +4222,7 @@ pub(crate) fn let_go_idle() {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 6] {
     let (windows, window_bytes) = {
-        let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         // Each copy once: a window may stand under several keys.
         let mut seen = std::collections::HashSet::new();
         let bytes: u64 = loose
@@ -7105,7 +7149,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
 /// bytes, true).
 pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
     let mut spans: Vec<(u64, u64, bool)> = buffers_read().iter().map(|(key, entry)| (key.0, entry.end - key.0, false)).collect();
-    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     spans.extend(loose.keys().map(|&(start, len)| (start, len, true)));
     spans
 }
@@ -7448,7 +7492,7 @@ fn fine() -> bool {
 /// which is copied once for each.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_cover() -> u64 {
-    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     cover(loose.keys().copied())
 }
 
@@ -8029,10 +8073,17 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
 fn exact_cap_bytes() -> u64 {
     static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
-        std::env::var("VICTORY_EXACT_CAP_MB")
+        if let Some(mb) = std::env::var("VICTORY_EXACT_CAP_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(0, |mb| mb << 20)
+        {
+            return mb << 20;
+        }
+        if crate::residency::limited_host_ram() {
+            128 << 20
+        } else {
+            0
+        }
     })
 }
 

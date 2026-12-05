@@ -200,6 +200,22 @@ fn bake_exact() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_EXACT").is_none_or(|v| v != "0"))
 }
 
+/// Frames to wait before re-checking a heap texture that was just found
+/// changed in place (`VICTORY_RECHECK_SOON=1`). Small/medium textures (< 2 MiB,
+/// such as faces/decals/UI) stay at 1 frame; multi-megabyte aliased surfaces
+/// (e.g. 8.29 MiB / 2.21 MiB video/dynamic textures) are throttled to cut PCIe
+/// upload and CPU detile traffic by 75%+ on 16 GB / Polaris hosts.
+fn recheck_changed_delay(bytes: u64, pressured: bool) -> u64 {
+    const LARGE_BYTES: u64 = 2 << 20;
+    if bytes < LARGE_BYTES {
+        1
+    } else if pressured {
+        8
+    } else {
+        RECHECK_FRAMES[0]
+    }
+}
+
 /// Whether a texture found changed with nothing to tell of it is looked at
 /// again in the next frame (`VICTORY_RECHECK_SOON=0`: after four, as
 /// before).
@@ -3963,10 +3979,10 @@ impl State {
                     continue;
                 }
                 if recheck_soon() {
-                    again_in = 1;
+                    again_in = recheck_changed_delay(len, crate::residency::pressured());
                 }
                 let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
-                if n < 200 || n.is_multiple_of(1000) {
+                if n < 8 || n.is_multiple_of(1000) {
                     // Whether its pages are the title's at other addresses
                     // too: what is written there is told of there alone.
                     let elsewhere = crate::inplace::shown_elsewhere(at as usize & !0xffff, (at + len) as usize);

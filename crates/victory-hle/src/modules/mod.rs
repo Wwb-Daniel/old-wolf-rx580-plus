@@ -46,6 +46,8 @@ pub mod xpackage;
 pub mod xstore;
 pub mod xsystem;
 pub mod xuser;
+#[cfg(windows)]
+pub mod xboxbvhbuilder;
 
 use crate::HleModule;
 
@@ -79,6 +81,10 @@ pub(crate) fn all() -> Vec<HleModule> {
     #[cfg(windows)]
     if fidelityfx::serving() {
         all.push(fidelityfx::module());
+    }
+    #[cfg(windows)]
+    if xboxbvhbuilder::serving() {
+        all.push(xboxbvhbuilder::module());
     }
     all
 }

@@ -40,6 +40,8 @@ mod cores;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
+mod director;
+#[cfg(windows)]
 mod draw;
 #[cfg(windows)]
 mod draw_map;

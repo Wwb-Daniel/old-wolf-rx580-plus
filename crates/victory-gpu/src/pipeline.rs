@@ -569,7 +569,35 @@ fn parse_skip_hashes(value: &str) -> HashMap<String, u32> {
 #[cfg(windows)]
 static SKIPS: std::sync::RwLock<Option<HashMap<String, u32>>> = std::sync::RwLock::new(None);
 #[cfg(windows)]
+static BASE_SKIPS: std::sync::RwLock<Option<HashMap<String, u32>>> = std::sync::RwLock::new(None);
+#[cfg(windows)]
+static AGENT_SKIPS: std::sync::RwLock<Option<HashMap<String, u32>>> = std::sync::RwLock::new(None);
+#[cfg(windows)]
 static SKIPS_READ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(windows)]
+fn rebuild_combined_skips() {
+    let mut merged = BASE_SKIPS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_default();
+    if let Some(agent) = AGENT_SKIPS.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        for (hash, &cadence) in agent {
+            let e = merged.entry(hash.clone()).or_insert(cadence);
+            *e = if *e == 0 || cadence == 0 { 0 } else { (*e).max(cadence) };
+        }
+    }
+    *SKIPS.write().unwrap_or_else(|e| e.into_inner()) = Some(merged);
+    SKIPS_READ.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+/// Live cadence/skip overlay controlled in-memory by the real-time quality agent (`director.rs`).
+#[cfg(windows)]
+pub(crate) fn set_agent_skips(agent: HashMap<String, u32>) {
+    *AGENT_SKIPS.write().unwrap_or_else(|e| e.into_inner()) = Some(agent);
+    rebuild_combined_skips();
+}
 
 #[cfg(windows)]
 fn skips_read() -> u32 {
@@ -593,8 +621,8 @@ fn skips_read() -> u32 {
             crate::switch::read_live(text);
             crate::cores::live_updated();
             tracing::info!(shaders = all.len(), "draws and dispatches left out (VICTORY_SKIP_PIPELINES, VICTORY_SKIP_FILE)");
-            *SKIPS.write().unwrap_or_else(|e| e.into_inner()) = Some(all);
-            SKIPS_READ.fetch_add(1, std::sync::atomic::Ordering::Release);
+            *BASE_SKIPS.write().unwrap_or_else(|e| e.into_inner()) = Some(all);
+            rebuild_combined_skips();
         };
         let Some(file) = file else {
             set("");

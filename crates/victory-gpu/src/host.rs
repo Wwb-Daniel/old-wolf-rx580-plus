@@ -701,6 +701,8 @@ fn sweep() {
     if crate::residency::pressured() {
         trim_spare_chunks();
         crate::texback::trim_spare();
+        crate::shadow::trim_snapshot_pool();
+        send::trim_spare();
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();

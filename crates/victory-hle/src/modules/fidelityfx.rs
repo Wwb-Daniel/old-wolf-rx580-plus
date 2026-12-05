@@ -293,12 +293,26 @@ fn load(dir: &Path) -> Result<(Host, String), String> {
     Ok((host, version))
 }
 
-fn is_fsr_4_1_2(name: &str) -> bool {
-    name.strip_prefix("4.1.2")
-        .is_some_and(|suffix| !suffix.starts_with(|c: char| c.is_ascii_digit()))
+fn version_priority(name: &str) -> u8 {
+    let starts_ver = |prefix: &str| {
+        name.strip_prefix(prefix)
+            .is_some_and(|suffix| !suffix.starts_with(|c: char| c.is_ascii_digit()))
+    };
+    if starts_ver("4.1.2") {
+        4
+    } else if starts_ver("4.") {
+        3
+    } else if starts_ver("3.1") || starts_ver("3.") {
+        2
+    } else if starts_ver("2.") {
+        1
+    } else {
+        0
+    }
 }
 
 /// The SDK supplies the version id to put in the context creation chain.
+/// Prefers FSR 4.1.2 on RDNA4 GPUs and falls back cleanly to FSR 3.1.x (e.g. 3.1.6 on RX 580).
 fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String), String> {
     let mut count = 0u64;
     let mut query = GetVersions {
@@ -330,6 +344,7 @@ fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String)
             "upscaler version names could not be queried (code {code})"
         ));
     }
+    let mut best: Option<(u8, u64, String)> = None;
     let mut available = Vec::new();
     for (id, name) in ids.into_iter().zip(names).take(count as usize) {
         if !name.is_null() {
@@ -337,14 +352,18 @@ fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String)
             let name = unsafe { CStr::from_ptr(name) }
                 .to_string_lossy()
                 .into_owned();
-            if is_fsr_4_1_2(&name) {
-                return Ok((id, name));
+            let prio = version_priority(&name);
+            available.push(name.clone());
+            if best.as_ref().is_none_or(|(p, ..)| prio > *p) {
+                best = Some((prio, id, name));
             }
-            available.push(name);
         }
     }
+    if let Some((_, id, name)) = best {
+        return Ok((id, name));
+    }
     Err(format!(
-        "no FSR 4.1.2 provider for this adapter (available: {})",
+        "no FidelityFX upscaler provider for this adapter (available: {})",
         available.join(", ")
     ))
 }
@@ -440,14 +459,13 @@ extern "C" fn ffxCreateContext(
     // SAFETY: a NUL-terminated name the DLL keeps, if any.
     let name = (!version.name.is_null())
         .then(|| unsafe { CStr::from_ptr(version.name) }.to_string_lossy());
-    if query_code != OK
-        || version.id != host.provider_id
-        || !name.as_deref().is_some_and(is_fsr_4_1_2)
-    {
+    if query_code != OK || version.id != host.provider_id {
         tracing::warn!(
             query_code,
             provider = name.as_deref().unwrap_or("?"),
-            "FidelityFX created a different provider than the requested 4.1.2"
+            expected_id = format_args!("{:#x}", host.provider_id),
+            got_id = format_args!("{:#x}", version.id),
+            "FidelityFX created a different provider than requested"
         );
         // SAFETY: the PC provider just created the context with this allocator.
         unsafe { (host.destroy)(context, memory) };

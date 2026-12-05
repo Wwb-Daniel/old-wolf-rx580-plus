@@ -5,6 +5,9 @@
 
 mod agility;
 mod census;
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 mod inspect;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;

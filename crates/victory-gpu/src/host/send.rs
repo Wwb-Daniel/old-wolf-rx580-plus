@@ -173,8 +173,8 @@ pub(crate) fn ram_census_stats() -> (usize, u64, u64) {
 }
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
-/// Optional `VICTORY_SEND_SPARE_MB` overrides the cap; with
-/// `VICTORY_PRELUDE_BATCH=1` on limited-RAM hosts defaults to 128 MiB.
+/// Optional `VICTORY_SEND_SPARE_MB` overrides the cap; on limited-RAM hosts
+/// (`<= 32 GiB` with `VICTORY_RESIDENCY=1`) defaults to 128 MiB.
 fn kept() -> u64 {
     static KEPT: OnceLock<u64> = OnceLock::new();
     *KEPT.get_or_init(|| {
@@ -186,7 +186,7 @@ fn kept() -> u64 {
         }
         if on_card() {
             256 << 20
-        } else if super::prelude_batch() && crate::residency::limited_host_ram() {
+        } else if crate::residency::limited_host_ram() {
             128 << 20
         } else {
             768 << 20
@@ -263,6 +263,26 @@ pub(super) fn give_back(memory: Memory) {
         dropped.push(spare.remove(0));
     }
     drop(spare);
+    for mem in dropped {
+        crate::host::retire_resource(mem.buffer);
+    }
+}
+
+/// Drops spare upload buffers under host/shared memory pressure so system RAM
+/// and DXGI shared GPU memory return promptly.
+pub(super) fn trim_spare() {
+    let keep = if crate::residency::critical_commit() { 0 } else { 32 << 20 };
+    let mut dropped = Vec::new();
+    {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.sort_by_key(|m| std::cmp::Reverse(m.size));
+        while spare.iter().map(|m| m.size).sum::<u64>() > keep {
+            if spare.is_empty() {
+                break;
+            }
+            dropped.push(spare.remove(0));
+        }
+    }
     for mem in dropped {
         crate::host::retire_resource(mem.buffer);
     }

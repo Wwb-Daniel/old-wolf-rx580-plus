@@ -590,7 +590,21 @@ fn paint_hud(s: &Snapshot) -> Canvas {
     };
     let fps_str = format!("{:.0} FPS", shown_fps.round());
     let next_x = c.text(8, 6, 2, fps_color(shown_fps), &fps_str);
-    if mult >= 2 {
+    if crate::director::enabled() {
+        let tier = crate::director::current_tier();
+        let ag_col = match tier {
+            crate::director::Tier::Q4 | crate::director::Tier::Q3 => GREEN,
+            crate::director::Tier::Q2 => YELLOW,
+            crate::director::Tier::Q1 | crate::director::Tier::Q0 => ORANGE,
+        };
+        let fg_badge = if mult >= 2 {
+            let eff = mult.min(crate::director::current_fg_cap().max(1));
+            format!("FG{} AG:{}", eff, tier.label())
+        } else {
+            format!("AG:{}", tier.label())
+        };
+        c.text(next_x + 6, 10, 1, ag_col, &fg_badge);
+    } else if mult >= 2 {
         let fg_badge = format!("IGPU {}X", mult);
         c.text(next_x + 6, 10, 1, GREEN, &fg_badge);
     }
@@ -1312,7 +1326,9 @@ impl Panel {
         if pressed() {
             shown().fetch_xor(true, Ordering::Relaxed);
         }
-        if !shown().load(Ordering::Relaxed) {
+        let hud_shown = shown().load(Ordering::Relaxed);
+        let agent_on = crate::director::enabled();
+        if !hud_shown && !agent_on {
             self.frames = 0;
             return;
         }
@@ -1373,37 +1389,59 @@ impl Panel {
         let (sys_used, sys_total, sys_commit, _) = system_memory();
         let (gpu_name, _) = gpu_info(host);
 
-        self.snap = Some(Snapshot {
-            fps,
-            frame_ms: ms,
-            gpu_ms,
-            gpu_pct,
-            submit_ms,
-            low1_fps,
-            max_ms: self.worst,
-            draws: c[10].round() as u64,
-            dropped: c[8].round() as u64,
-            width: self.last_size.0,
-            height: self.last_size.1,
-            gpu_name: gpu_name.clone(),
-            vram_used_gb: gb(used),
-            vram_budget_gb: gb(budget),
-            vram_shared_gb: gb(shared),
-            vram_rt_gb: gb(rt_bytes),
-            vram_tex_gb: gb(tex_bytes),
-            vram_buf_gb: gb(buf_bytes),
-            vram_bvh_gb: gb(bvh_bytes),
-            vram_oth_gb: gb(oth_bytes),
-            cpu_name: cpu_name().to_owned(),
-            cpu_pct: self.cpu.total_pct,
-            cores_pct: self.cpu.cores_pct.clone(),
-            proc_ram_gb: gb(private),
-            sys_ram_used_gb: gb(sys_used),
-            sys_ram_total_gb: gb(sys_total),
-            sys_commit_gb: gb(sys_commit),
-            history_ms: self.history.iter().copied().collect(),
-        });
-        self.changed = true;
+        let draws = c[10].round() as u64;
+        let free_ram_gb = gb(sys_total.saturating_sub(sys_used));
+        if agent_on {
+            let mult = crate::igpu_fg::active_multiplier();
+            let disp_fps = if mult >= 2 {
+                crate::igpu_fg::display_fps().unwrap_or(fps * f64::from(mult))
+            } else {
+                fps
+            };
+            crate::director::tick(crate::director::Telemetry {
+                base_fps: fps,
+                display_fps: disp_fps,
+                frame_ms: ms,
+                max_ms: self.worst,
+                gpu_pct,
+                draws,
+                free_ram_gb,
+                motion_px: crate::igpu_fg::last_motion_px(),
+            });
+        }
+        if hud_shown {
+            self.snap = Some(Snapshot {
+                fps,
+                frame_ms: ms,
+                gpu_ms,
+                gpu_pct,
+                submit_ms,
+                low1_fps,
+                max_ms: self.worst,
+                draws,
+                dropped: c[8].round() as u64,
+                width: self.last_size.0,
+                height: self.last_size.1,
+                gpu_name: gpu_name.clone(),
+                vram_used_gb: gb(used),
+                vram_budget_gb: gb(budget),
+                vram_shared_gb: gb(shared),
+                vram_rt_gb: gb(rt_bytes),
+                vram_tex_gb: gb(tex_bytes),
+                vram_buf_gb: gb(buf_bytes),
+                vram_bvh_gb: gb(bvh_bytes),
+                vram_oth_gb: gb(oth_bytes),
+                cpu_name: cpu_name().to_owned(),
+                cpu_pct: self.cpu.total_pct,
+                cores_pct: self.cpu.cores_pct.clone(),
+                proc_ram_gb: gb(private),
+                sys_ram_used_gb: gb(sys_used),
+                sys_ram_total_gb: gb(sys_total),
+                sys_commit_gb: gb(sys_commit),
+                history_ms: self.history.iter().copied().collect(),
+            });
+            self.changed = true;
+        }
         (self.since, self.frames, self.worst) = (now, 0, 0.0);
         self.cost = now.elapsed();
     }

@@ -348,12 +348,12 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
 
 /// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
 /// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
-/// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
-/// object `out` names and draws with it; on failure it goes without that
-/// pipeline, silently. What the descriptions hold is not known: the calls
-/// fail as they always did, with `out` null, and the first ones log the
-/// description's words and what its first word points at, so that the two
-/// methods can be written.
+/// id, out)` against its precompiled Scarlett PSO cache (`0x1475ddb90`,
+/// loaded via `0x14248dc30`), passing compressed RDNA2/hardware blobs
+/// (decompressed via `0x14086f8e0`, magic `0xdce7`) rather than DXIL/DXBC.
+/// Returning `E_NOTIMPL` with `out` null is required and clean: `0x218`
+/// falls back to `create_compute_x` (0x1f0), and `0x1c8` misses are handled
+/// by `create_stream` (0x2b0) on draw.
 /// shortcut: not implemented. Answering `S_OK` here without making the
 /// pipeline would hand the title whatever its stack held as an object.
 extern "system" fn unknown_pipeline<const SLOT: usize>(
@@ -369,7 +369,7 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
     }
-    if calls <= 4 || calls.is_power_of_two() {
+    if tracing::enabled!(tracing::Level::DEBUG) && (calls <= 4 || calls.is_power_of_two()) {
         // Sixteen 64-bit words at `at`, read through the kernel: neither
         // pointer is known to be mapped.
         #[cfg(windows)]
@@ -388,12 +388,12 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         let first = description
             .as_ref()
             .and_then(|w| words(w[0] as usize));
-        tracing::warn!(
+        tracing::debug!(
             slot = format_args!("{:#x}", SLOT),
             calls,
             description = format_args!("{description:x?}"),
             first_points_at = format_args!("{first:x?}"),
-            "a pipeline creation method that is not implemented: the title goes without this pipeline"
+            "precompiled Scarlett pipeline slot skipped (falling back to bytecode PSO)"
         );
     }
     E_NOTIMPL

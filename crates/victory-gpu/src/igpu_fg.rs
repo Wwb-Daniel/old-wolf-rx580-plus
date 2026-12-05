@@ -40,15 +40,29 @@ const MAX_FLOW_UV_Y: f32 = 0.25; // +-180 px at 720 tall (covers +-120 px target
 
 static ACTIVE_MULTIPLIER: AtomicU32 = AtomicU32::new(0);
 static DISPLAY_FPS_X10: AtomicU32 = AtomicU32::new(0);
+static AGENT_FG_CAP: AtomicU32 = AtomicU32::new(0);
+static AGENT_WARP_STRENGTH_BITS: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0f32
+static LAST_MOTION_PX_BITS: AtomicU32 = AtomicU32::new(0);
 
-/// Requested multiplier from `VICTORY_IGPU_FG` (`0` = disabled, `2` or `3` = active).
+/// Live override from the real-time quality & performance agent (`director.rs`).
+pub(crate) fn set_agent_control(fg_cap: u32, warp_strength: f32) {
+    AGENT_FG_CAP.store(fg_cap.clamp(1, 4), Ordering::Relaxed);
+    AGENT_WARP_STRENGTH_BITS.store(warp_strength.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+}
+
+/// Last measured median scene/camera motion in output pixels.
+pub(crate) fn last_motion_px() -> f32 {
+    f32::from_bits(LAST_MOTION_PX_BITS.load(Ordering::Relaxed))
+}
+
+/// Requested multiplier from `VICTORY_IGPU_FG` (`0` = disabled, `2`, `3` or `4` = active).
 pub(crate) fn requested_multiplier() -> u32 {
     parse_multiplier(std::env::var("VICTORY_IGPU_FG").ok().as_deref())
 }
 
 pub(crate) fn parse_multiplier(raw: Option<&str>) -> u32 {
     match raw.map(str::trim).and_then(|s| s.parse::<u32>().ok()) {
-        Some(n) if n >= 2 => n.min(3),
+        Some(n) if n >= 2 => n.min(4),
         _ => 0,
     }
 }
@@ -114,10 +128,10 @@ fn estimate_uhd630_budget_ms(width: u32, height: u32, hierarchical: bool) -> (f3
 /// with the bridge (`VICTORY_IGPU_FG=2|3`) or there is nothing to switch.
 static LIVE_MULTIPLIER: AtomicU32 = AtomicU32::new(0);
 
-/// The line `@fg=<1|2|3>` of `text`.
+/// The line `@fg=<1|2|3|4>` of `text`.
 pub(crate) fn read_live(text: &str) {
     let given = text.lines().find_map(|l| l.trim().strip_prefix("@fg=")?.trim().parse::<u32>().ok());
-    LIVE_MULTIPLIER.store(given.filter(|n| (1..=3).contains(n)).unwrap_or(0), Ordering::Relaxed);
+    LIVE_MULTIPLIER.store(given.filter(|n| (1..=4).contains(n)).unwrap_or(0), Ordering::Relaxed);
 }
 
 /// Active dual-GPU frame generation multiplier (`0` when inactive, `2` or `3` when running).
@@ -509,19 +523,19 @@ float2 mid_ps(V v) : SV_Target {
         best_cost = sad9(v.uv, best) + 0.001 * length(best);
         [loop] for (int i = 1; i < 6; i++) {
             float2 s = seeds[i];
-            float c = sad9(v.uv, s) + 0.001 * length(s) + 0.008 * length(s - prior);
+            float c = sad9(v.uv, s) + 0.001 * length(s) + 0.018 * length(s - prior);
             if (c < best_cost) { best_cost = c; best = s; }
         }
         // At 1/32 (mode > 1.5), also test (0,0) and +-4x+-2 around zero (+-128x+-64 px)
         // so moving foreground objects over static backgrounds are discovered cleanly.
         if (mode > 1.5) {
-            float cz = sad9(v.uv, float2(0, 0)) + 0.008 * length(prior);
+            float cz = sad9(v.uv, float2(0, 0)) + 0.014 * length(prior);
             if (cz < best_cost) { best_cost = cz; best = float2(0, 0); }
             [loop] for (int gy = -2; gy <= 2; gy++) {
                 [loop] for (int gx = -4; gx <= 4; gx++) {
                     if (gx == 0 && gy == 0) continue;
                     float2 cand = float2((float)gx, (float)gy) * px;
-                    float c = sad9(v.uv, cand) + 0.0015 * length(cand) + 0.008 * length(cand - prior);
+                    float c = sad9(v.uv, cand) + 0.0015 * length(cand) + 0.014 * length(cand - prior);
                     if (c < best_cost) { best_cost = c; best = cand; }
                 }
             }
@@ -533,15 +547,15 @@ float2 mid_ps(V v) : SV_Target {
             float2 bx = best;
             float2 cx0 = clamp_mv(bx + float2(-st * px.x, 0));
             float2 cx1 = clamp_mv(bx + float2( st * px.x, 0));
-            float k0 = sad9(v.uv, cx0) + 0.001 * length(cx0) + 0.008 * length(cx0 - prior);
-            float k1 = sad9(v.uv, cx1) + 0.001 * length(cx1) + 0.008 * length(cx1 - prior);
+            float k0 = sad9(v.uv, cx0) + 0.001 * length(cx0) + 0.018 * length(cx0 - prior);
+            float k1 = sad9(v.uv, cx1) + 0.001 * length(cx1) + 0.018 * length(cx1 - prior);
             if (k0 < best_cost) { best_cost = k0; best = cx0; }
             if (k1 < best_cost) { best_cost = k1; best = cx1; }
             float2 by = best;
             float2 cy0 = clamp_mv(by + float2(0, -st * px.y));
             float2 cy1 = clamp_mv(by + float2(0,  st * px.y));
-            float m0 = sad9(v.uv, cy0) + 0.001 * length(cy0) + 0.008 * length(cy0 - prior);
-            float m1 = sad9(v.uv, cy1) + 0.001 * length(cy1) + 0.008 * length(cy1 - prior);
+            float m0 = sad9(v.uv, cy0) + 0.001 * length(cy0) + 0.018 * length(cy0 - prior);
+            float m1 = sad9(v.uv, cy1) + 0.001 * length(cy1) + 0.018 * length(cy1 - prior);
             if (m0 < best_cost) { best_cost = m0; best = cy0; }
             if (m1 < best_cost) { best_cost = m1; best = cy1; }
         }
@@ -558,7 +572,7 @@ float2 mid_ps(V v) : SV_Target {
         best_cost = sad5(v.uv, best) + 0.001 * length(best);
         [loop] for (int i = 1; i < 5; i++) {
             float2 s = seeds[i];
-            float c = sad5(v.uv, s) + 0.001 * length(s) + 0.008 * length(s - prior);
+            float c = sad5(v.uv, s) + 0.001 * length(s) + 0.018 * length(s - prior);
             if (c < best_cost) { best_cost = c; best = s; }
         }
         static const float STEPS[3] = { 2.0, 1.0, 0.5 };
@@ -567,15 +581,15 @@ float2 mid_ps(V v) : SV_Target {
             float2 bx = best;
             float2 cx0 = clamp_mv(bx + float2(-st * px.x, 0));
             float2 cx1 = clamp_mv(bx + float2( st * px.x, 0));
-            float k0 = sad5(v.uv, cx0) + 0.001 * length(cx0) + 0.008 * length(cx0 - prior);
-            float k1 = sad5(v.uv, cx1) + 0.001 * length(cx1) + 0.008 * length(cx1 - prior);
+            float k0 = sad5(v.uv, cx0) + 0.001 * length(cx0) + 0.018 * length(cx0 - prior);
+            float k1 = sad5(v.uv, cx1) + 0.001 * length(cx1) + 0.018 * length(cx1 - prior);
             if (k0 < best_cost) { best_cost = k0; best = cx0; }
             if (k1 < best_cost) { best_cost = k1; best = cx1; }
             float2 by = best;
             float2 cy0 = clamp_mv(by + float2(0, -st * px.y));
             float2 cy1 = clamp_mv(by + float2(0,  st * px.y));
-            float m0 = sad5(v.uv, cy0) + 0.001 * length(cy0) + 0.008 * length(cy0 - prior);
-            float m1 = sad5(v.uv, cy1) + 0.001 * length(cy1) + 0.008 * length(cy1 - prior);
+            float m0 = sad5(v.uv, cy0) + 0.001 * length(cy0) + 0.018 * length(cy0 - prior);
+            float m1 = sad5(v.uv, cy1) + 0.001 * length(cy1) + 0.018 * length(cy1 - prior);
             if (m0 < best_cost) { best_cost = m0; best = cy0; }
             if (m1 < best_cost) { best_cost = m1; best = cy1; }
         }
@@ -600,7 +614,7 @@ float2 fine_ps(V v) : SV_Target {
     float best_cost = sad5(v.uv, best) + 0.001 * length(best);
     [loop] for (int i = 1; i < 5; i++) {
         float2 s = seeds[i];
-        float c = sad5(v.uv, s) + 0.001 * length(s) + 0.01 * length(s - prior);
+        float c = sad5(v.uv, s) + 0.001 * length(s) + 0.022 * length(s - prior);
         if (c < best_cost) {
             best_cost = c;
             best = s;
@@ -610,30 +624,30 @@ float2 fine_ps(V v) : SV_Target {
     float2 bx = best;
     [unroll] for (int ox = -1; ox <= 1; ox += 2) {
         float2 cand = clamp_mv(bx + float2((float)ox, 0) * px);
-        float c = sad5(v.uv, cand) + 0.001 * length(cand) + 0.01 * length(cand - prior);
+        float c = sad5(v.uv, cand) + 0.001 * length(cand) + 0.022 * length(cand - prior);
         if (c < best_cost) { best_cost = c; best = cand; }
     }
     float2 by = best;
     [unroll] for (int oy = -1; oy <= 1; oy += 2) {
         float2 cand = clamp_mv(by + float2(0, (float)oy) * px);
-        float c = sad5(v.uv, cand) + 0.001 * length(cand) + 0.01 * length(cand - prior);
+        float c = sad5(v.uv, cand) + 0.001 * length(cand) + 0.022 * length(cand - prior);
         if (c < best_cost) { best_cost = c; best = cand; }
     }
     // Pass 2: separable +-1 texel at 1/2 res (+-2 full-res px) using widened half-res pyramid.
     float c0 = sad5_fine(v.uv, best);
-    best_cost = c0 + 0.001 * length(best) + 0.01 * length(best - prior);
+    best_cost = c0 + 0.001 * length(best) + 0.022 * length(best - prior);
     bx = best;
     [unroll] for (int fx = -1; fx <= 1; fx += 2) {
         float2 cand = clamp_mv(bx + float2((float)fx, 0) * fpx);
         float sc = sad5_fine(v.uv, cand);
-        float c = sc + 0.001 * length(cand) + 0.01 * length(cand - prior);
+        float c = sc + 0.001 * length(cand) + 0.022 * length(cand - prior);
         if (c < best_cost) { best_cost = c; c0 = sc; best = cand; }
     }
     by = best;
     [unroll] for (int fy = -1; fy <= 1; fy += 2) {
         float2 cand = clamp_mv(by + float2(0, (float)fy) * fpx);
         float sc = sad5_fine(v.uv, cand);
-        float c = sc + 0.001 * length(cand) + 0.01 * length(cand - prior);
+        float c = sc + 0.001 * length(cand) + 0.022 * length(cand - prior);
         if (c < best_cost) { best_cost = c; c0 = sc; best = cand; }
     }
     // Pass 3: +-0.5 texel at 1/2 res (+-1 full-res px) + parabolic sub-pixel fit.
@@ -680,12 +694,12 @@ float2 smooth_ps(V v) : SV_Target {
         }
     }
     float2 med = float2(median9(xs), median9(ys));
-    // Edge-preserving bilateral smooth around the 3x3 median.
-    float2 acc = med * 2.0;
-    float wsum = 2.0;
+    // Edge-preserving bilateral smooth around the 3x3 median (wider tolerance removes wavy block warp on walls/roads).
+    float2 acc = med * 3.0;
+    float wsum = 3.0;
     [unroll] for (int k = 0; k < 9; k++) {
         float d = length(vals[k] - med);
-        float w = saturate(1.0 - d / 0.004);
+        float w = saturate(1.0 - d / 0.010);
         acc += vals[k] * w;
         wsum += w;
     }
@@ -703,7 +717,7 @@ cbuffer Params : register(b0) {
     float inv_fh;
     float max_uv_x;
     float max_uv_y;
-    float pad0;
+    float warp_strength;
 };
 Texture2D<float4> prev_tex : register(t0);
 Texture2D<float4> curr_tex : register(t1);
@@ -768,14 +782,16 @@ float4 warp_ps(V v) : SV_Target {
     float s_d = dot(cand_d, cand_d); if (s_d > best * 1.3) { best = s_d; nb = cand_d; }
     float s_u = dot(cand_u, cand_u); if (s_u > best * 1.3) { best = s_u; nb = cand_u; }
     float e_mv = mismatch(v.uv, mv);
-    // Taken only where the frames agree better along it.
+    float e_0 = mismatch(v.uv, float2(0, 0));
+    // Taken only where the neighbour explains the frames clearly better AND beats zero-motion
+    // (prevents fast camera-pan background flow from ripping static 3rd-person silhouettes).
     [branch] if (dot(nb - mv, nb - mv) > 1e-8) {
         float e_nb = mismatch(v.uv, nb);
-        float take = smoothstep(-0.002, 0.006, e_mv - e_nb);
+        float beats_zero = smoothstep(-0.004, 0.014, e_0 - e_nb);
+        float take = smoothstep(0.010, 0.032, e_mv - e_nb) * beats_zero;
         mv = lerp(mv, nb, take);
         e_mv = lerp(e_mv, e_nb, take);
     }
-    float e_0 = mismatch(v.uv, float2(0, 0));
 
     float2 uv_p = v.uv - mv * t;
     float2 uv_c = v.uv + mv * (1.0 - t);
@@ -785,15 +801,15 @@ float4 warp_ps(V v) : SV_Target {
     // Soft weights instead of a per-pixel choice: a hard choice between the
     // two warped frames broke silhouettes (feet, arms) into blocks.
     float mv_mag = length(mv);
-    float tol = max(0.005, 0.25 * mv_mag);
+    float tol = max(0.004, 0.20 * mv_mag);
     float2 mv_at_p = flow_tex.SampleLevel(lin, saturate(uv_p), 0).xy;
     float2 mv_at_c = flow_tex.SampleLevel(lin, saturate(uv_c), 0).xy;
-    float wp = (in_p ? 1.0 : 0.0) * (1.0 - smoothstep(tol, 3.0 * tol, length(mv_at_p - mv)));
-    float wc = (in_c ? 1.0 : 0.0) * (1.0 - smoothstep(tol, 3.0 * tol, length(mv_at_c - mv)));
+    float wp = (in_p ? 1.0 : 0.0) * (1.0 - smoothstep(tol, 2.5 * tol, length(mv_at_p - mv)));
+    float wc = (in_c ? 1.0 : 0.0) * (1.0 - smoothstep(tol, 2.5 * tol, length(mv_at_c - mv)));
 
     float spread = length(mv_r - mv_l) + length(mv_d - mv_u);
-    float lim = max(0.014, 0.45 * mv_mag);
-    float coh = 1.0 - smoothstep(lim, 3.0 * lim, spread);
+    float lim = max(0.006, 0.18 * mv_mag);
+    float coh = 1.0 - smoothstep(lim, 2.2 * lim, spread);
 
     float3 c0 = prev_tex.SampleLevel(lin, saturate(uv_p), 0).rgb;
     float3 c1 = curr_tex.SampleLevel(lin, saturate(uv_c), 0).rgb;
@@ -808,15 +824,22 @@ float4 warp_ps(V v) : SV_Target {
     float3 one = lerp(c0, c1, smoothstep(0.35, 0.65, tc / max(tp + tc, 1e-5)));
     float3 warped = lerp(both, one, smoothstep(0.06, 0.16, diff));
 
-    // Where neither side is trusted, or moving explains the frames no better
-    // than standing still: the frames where they stand, blended; the nearest
-    // alone where they differ much (no ghosts).
+    // Where neither side is trusted, flow diverges (disocclusion/parallax), or
+    // the warped match itself has high error: fall back cleanly to the real frame
+    // instead of stretching/warping geometry like jelly during camera turns.
     float3 p_0 = prev_tex.SampleLevel(lin, v.uv, 0).rgb;
     float3 c_0 = curr_tex.SampleLevel(lin, v.uv, 0).rgb;
     float still = dot(abs(p_0 - c_0), float3(0.299, 0.587, 0.114));
     float3 near_real = lerp(lerp(p_0, c_0, t), t < 0.5 ? p_0 : c_0, smoothstep(0.06, 0.16, still));
-    float trust = max(max(wp, wc), coh * 0.5) * (mv_mag < 0.0005 ? 1.0 : saturate(coh + 0.35));
-    trust = saturate(trust * 1.4) * smoothstep(0.0005 + 0.04 * e_0, 0.002 + 0.18 * e_0, e_0 - e_mv);
+    float bilateral_ok = 1.0 - smoothstep(0.045, 0.11, e_mv);
+    float edge_unilateral = abs(wp - wc);
+    float match_ok = max(bilateral_ok, edge_unilateral * (1.0 - smoothstep(0.09, 0.22, e_mv)));
+    // Non-rigid motion guard (walking/running limbs & body): if both sides claim valid flow
+    // yet warped RGB disagree strongly, fall back toward `near_real` instead of distorting limbs.
+    float nonrigid_ok = 1.0 - min(wp, wc) * smoothstep(0.065, 0.16, diff);
+    float flow_ok = max(wp, wc) * (mv_mag < 0.0005 ? 1.0 : coh);
+    float explain_ok = smoothstep(0.0005 + 0.04 * e_0, 0.002 + 0.18 * e_0, e_0 - e_mv);
+    float trust = saturate(flow_ok * match_ok * nonrigid_ok * explain_ok) * saturate(warp_strength);
     return float4(lerp(near_real, warped, trust), 1.0);
 }
 "#;
@@ -857,6 +880,14 @@ fn compile_hlsl(source: &str, name: PCSTR, entry: PCSTR, target: PCSTR) -> windo
     code.ok_or_else(windows::core::Error::empty)
 }
 
+struct SendRes(ID3D12Resource);
+// SAFETY: D3D12 resources are free-threaded COM objects synchronized via GPU fences.
+unsafe impl Send for SendRes {}
+
+struct SendFence(ID3D12Fence);
+// SAFETY: D3D12 fences are free-threaded COM objects.
+unsafe impl Send for SendFence {}
+
 struct ReadbackSlot {
     buf: ID3D12Resource,
     mapped: NonNull<u8>,
@@ -867,6 +898,21 @@ struct ReadbackSlot {
 // SAFETY: only accessed cleanly via synchronization between presenter and handoff thread.
 unsafe impl Send for ReadbackSlot {}
 
+struct VramSlot {
+    tex: ID3D12Resource,
+    fence_val: u64,
+    in_use: bool,
+}
+
+// SAFETY: D3D12 default-heap textures synchronized via GPU fence + completed flags.
+unsafe impl Send for VramSlot {}
+
+struct VramPacket {
+    tex: SendRes,
+    slot_idx: usize,
+    fence_val: u64,
+}
+
 struct FramePacket {
     width: u32,
     height: u32,
@@ -874,6 +920,7 @@ struct FramePacket {
     format: DXGI_FORMAT,
     hud_rect: [u32; 4],
     bytes: Vec<u8>,
+    vram: Option<VramPacket>,
 }
 
 struct SharedState {
@@ -912,8 +959,10 @@ pub(crate) struct IgpuBridge {
     height: u32,
     format: DXGI_FORMAT,
     row_pitch: u32,
+    same_gpu: bool,
     pub(crate) target: ID3D12Resource,
     slots: Vec<ReadbackSlot>,
+    vram_slots: Vec<VramSlot>,
     next_slot: usize,
     rx_fence: ID3D12Fence,
     pace_event: HANDLE,
@@ -932,6 +981,7 @@ pub(crate) struct PreparedIgpu {
     pipes: FgPipelines,
     adapter_name: String,
     vendor_id: u32,
+    same_gpu: bool,
     format: DXGI_FORMAT,
     hierarchical: bool,
     multiplier: u32,
@@ -993,7 +1043,7 @@ fn prepare_igpu_background(
     multiplier: u32,
 ) -> anyhow::Result<PreparedIgpu> {
     let t0 = Instant::now();
-    let Some((adapter, adapter_name, vendor_id)) = select_secondary_adapter(primary_luid) else {
+    let Some((adapter, adapter_name, vendor_id, same_gpu)) = select_secondary_adapter(primary_luid) else {
         anyhow::bail!("no secondary hardware GPU (Intel iGPU) found");
     };
     // SAFETY: valid secondary DXGI adapter and D3D12 device/queue creation.
@@ -1003,6 +1053,7 @@ fn prepare_igpu_background(
         let device = dev_opt.ok_or_else(|| anyhow::anyhow!("D3D12CreateDevice returned None"))?;
         let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
             ..Default::default()
         })?;
         let pipes = FgPipelines::new(&device, format, hierarchical)?;
@@ -1013,6 +1064,7 @@ fn prepare_igpu_background(
             pipes,
             adapter_name,
             vendor_id,
+            same_gpu,
             format,
             hierarchical,
             multiplier,
@@ -1050,6 +1102,44 @@ fn make_rx_target(device: &ID3D12Device, width: u32, height: u32, format: DXGI_F
         )?;
     }
     res.ok_or_else(windows::core::Error::empty)
+}
+
+fn make_vram_slots(
+    device: &ID3D12Device,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+) -> windows::core::Result<Vec<VramSlot>> {
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(width),
+        Height: height,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+        ..Default::default()
+    };
+    let mut slots = Vec::with_capacity(READBACK_SLOTS);
+    for _ in 0..READBACK_SLOTS {
+        let mut res: Option<ID3D12Resource> = None;
+        // SAFETY: valid DEFAULT-heap texture creation in COMMON state for zero-copy same-GPU transfer.
+        unsafe {
+            device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut res,
+            )?;
+        }
+        let tex = res.ok_or_else(windows::core::Error::empty)?;
+        slots.push(VramSlot { tex, fence_val: 0, in_use: false });
+    }
+    Ok(slots)
 }
 
 fn make_readback_slots(device: &ID3D12Device, width: u32, height: u32) -> windows::core::Result<(u32, Vec<ReadbackSlot>)> {
@@ -1117,7 +1207,7 @@ fn fg_tearing_supported(factory: &IDXGIFactory2) -> bool {
     }
 }
 
-fn select_secondary_adapter(primary_luid: LUID) -> Option<(IDXGIAdapter1, String, u32)> {
+fn select_secondary_adapter(primary_luid: LUID) -> Option<(IDXGIAdapter1, String, u32, bool)> {
     let filter = std::env::var("VICTORY_IGPU_ADAPTER")
         .ok()
         .map(|s| s.trim().to_ascii_lowercase())
@@ -1126,7 +1216,7 @@ fn select_secondary_adapter(primary_luid: LUID) -> Option<(IDXGIAdapter1, String
     // SAFETY: plain DXGI enumeration.
     unsafe {
         let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
-        let mut best: Option<(u32, IDXGIAdapter1, String, u32)> = None;
+        let mut best: Option<(u32, IDXGIAdapter1, String, u32, bool)> = None;
         let mut i = 0u32;
         while let Ok(adapter) = factory.EnumAdapters1(i) {
             i += 1;
@@ -1155,10 +1245,10 @@ fn select_secondary_adapter(primary_luid: LUID) -> Option<(IDXGIAdapter1, String
                 1
             };
             if best.as_ref().is_none_or(|(p, ..)| priority > *p) {
-                best = Some((priority, adapter, name, desc.VendorId));
+                best = Some((priority, adapter, name, desc.VendorId, is_primary));
             }
         }
-        best.map(|(_, a, n, v)| (a, n, v))
+        best.map(|(_, a, n, v, same)| (a, n, v, same))
     }
 }
 
@@ -1181,13 +1271,18 @@ impl IgpuBridge {
         let hierarchical = prepared.hierarchical;
         let adapter_name = prepared.adapter_name.clone();
         let vendor_id = prepared.vendor_id;
+        let same_gpu = prepared.same_gpu;
         let compile_ms = prepared.compile_ms;
 
         let target = make_rx_target(&host.device, width, height, format)?;
-        let (row_pitch, slots) = make_readback_slots(&host.device, width, height)?;
+        let (row_pitch, slots, vram_slots) = if same_gpu {
+            (0, Vec::new(), make_vram_slots(&host.device, width, height, format)?)
+        } else {
+            let (rp, sl) = make_readback_slots(&host.device, width, height)?;
+            (rp, sl, Vec::new())
+        };
         // SAFETY: valid primary device and event creation.
         let rx_fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
-        let rx_event = unsafe { CreateEventW(None, false, false, None)? };
         let pace_event = unsafe { CreateEventW(None, false, false, None)? };
 
         let shared = Arc::new((
@@ -1214,11 +1309,21 @@ impl IgpuBridge {
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<anyhow::Result<()>>(1);
         let hwnd_raw = hwnd.0 as usize;
         let shared_igpu = shared.clone();
+        let worker_rx_fence = same_gpu.then(|| SendFence(rx_fence.clone()));
+        let worker_completed = completed_slots.clone();
         let igpu_thread = std::thread::Builder::new()
             .name("victory-igpu-fg".into())
             .spawn(move || {
                 let hwnd = HWND(hwnd_raw as *mut c_void);
-                match IgpuWorker::from_prepared(prepared, hwnd, width, height, format) {
+                match IgpuWorker::from_prepared(
+                    prepared,
+                    hwnd,
+                    width,
+                    height,
+                    format,
+                    worker_rx_fence,
+                    worker_completed,
+                ) {
                     Ok(mut worker) => {
                         let _ = init_tx.send(Ok(()));
                         worker.run(shared_igpu);
@@ -1241,84 +1346,93 @@ impl IgpuBridge {
             }
         }
 
-        let rx_fence_clone = rx_fence.clone();
-        let rx_event_raw = rx_event.0 as usize;
-        let handoff_q_c = handoff_q.clone();
-        let completed_c = completed_slots.clone();
-        let shared_c = shared.clone();
-        let handoff_thread = std::thread::Builder::new()
-            .name("victory-igpu-handoff".into())
-            .spawn(move || {
-                let event = HANDLE(rx_event_raw as *mut c_void);
-                loop {
-                    let job = {
-                        let mut st = handoff_q_c.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        while st.jobs.is_empty() {
-                            if st.stopped {
-                                st.busy = false;
-                                handoff_q_c.idle_cv.notify_all();
-                                return;
+        let handoff_thread = if same_gpu {
+            None
+        } else {
+            let rx_event = unsafe { CreateEventW(None, false, false, None)? };
+            let rx_fence_clone = rx_fence.clone();
+            let rx_event_raw = rx_event.0 as usize;
+            let handoff_q_c = handoff_q.clone();
+            let completed_c = completed_slots.clone();
+            let shared_c = shared.clone();
+            Some(
+                std::thread::Builder::new()
+                    .name("victory-igpu-handoff".into())
+                    .spawn(move || {
+                        let event = HANDLE(rx_event_raw as *mut c_void);
+                        loop {
+                            let job = {
+                                let mut st = handoff_q_c.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                while st.jobs.is_empty() {
+                                    if st.stopped {
+                                        st.busy = false;
+                                        handoff_q_c.idle_cv.notify_all();
+                                        return;
+                                    }
+                                    st = handoff_q_c.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                                }
+                                st.busy = true;
+                                st.jobs.remove(0)
+                            };
+                            // SAFETY: waiting on RX 580 copy completion before reading mapped READBACK slot.
+                            unsafe {
+                                if rx_fence_clone.GetCompletedValue() < job.fence_val
+                                    && rx_fence_clone.SetEventOnCompletion(job.fence_val, event).is_ok()
+                                {
+                                    let _ = WaitForSingleObject(event, INFINITE);
+                                }
                             }
-                            st = handoff_q_c.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                            let byte_len = job.row_pitch as usize * job.height as usize;
+                            let mut buf = {
+                                let mut st = shared_c.0.lock().unwrap_or_else(|e| e.into_inner());
+                                st.recycle.take().unwrap_or_else(|| Vec::with_capacity(byte_len))
+                            };
+                            buf.resize(byte_len, 0);
+                            // SAFETY: fence completed; slot remains untouched until `completed_slots[idx] = true`.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    job.mapped_ptr as *const u8,
+                                    buf.as_mut_ptr(),
+                                    byte_len,
+                                );
+                            }
+                            {
+                                let mut flags = completed_c.lock().unwrap_or_else(|e| e.into_inner());
+                                flags[job.slot_idx] = true;
+                            }
+                            {
+                                let mut st = handoff_q_c.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                st.busy = false;
+                                if st.jobs.is_empty() {
+                                    handoff_q_c.idle_cv.notify_all();
+                                }
+                            }
+                            let (mtx, cv) = &*shared_c;
+                            let mut st = mtx.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(old) = st.latest.take() {
+                                st.recycle = Some(old.bytes);
+                            }
+                            st.latest = Some(FramePacket {
+                                width: job.width,
+                                height: job.height,
+                                row_pitch: job.row_pitch,
+                                format: job.format,
+                                hud_rect: job.hud_rect,
+                                bytes: buf,
+                                vram: None,
+                            });
+                            cv.notify_one();
                         }
-                        st.busy = true;
-                        st.jobs.remove(0)
-                    };
-                    // SAFETY: waiting on RX 580 copy completion before reading mapped READBACK slot.
-                    unsafe {
-                        if rx_fence_clone.GetCompletedValue() < job.fence_val
-                            && rx_fence_clone.SetEventOnCompletion(job.fence_val, event).is_ok()
-                        {
-                            let _ = WaitForSingleObject(event, INFINITE);
-                        }
-                    }
-                    let byte_len = job.row_pitch as usize * job.height as usize;
-                    let mut buf = {
-                        let mut st = shared_c.0.lock().unwrap_or_else(|e| e.into_inner());
-                        st.recycle.take().unwrap_or_else(|| Vec::with_capacity(byte_len))
-                    };
-                    buf.resize(byte_len, 0);
-                    // SAFETY: fence completed; slot remains untouched until `completed_slots[idx] = true`.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            job.mapped_ptr as *const u8,
-                            buf.as_mut_ptr(),
-                            byte_len,
-                        );
-                    }
-                    {
-                        let mut flags = completed_c.lock().unwrap_or_else(|e| e.into_inner());
-                        flags[job.slot_idx] = true;
-                    }
-                    {
-                        let mut st = handoff_q_c.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        st.busy = false;
-                        if st.jobs.is_empty() {
-                            handoff_q_c.idle_cv.notify_all();
-                        }
-                    }
-                    let (mtx, cv) = &*shared_c;
-                    let mut st = mtx.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(old) = st.latest.take() {
-                        st.recycle = Some(old.bytes);
-                    }
-                    st.latest = Some(FramePacket {
-                        width: job.width,
-                        height: job.height,
-                        row_pitch: job.row_pitch,
-                        format: job.format,
-                        hud_rect: job.hud_rect,
-                        bytes: buf,
-                    });
-                    cv.notify_one();
-                }
-            })?;
+                    })?,
+            )
+        };
 
         ACTIVE_MULTIPLIER.store(multiplier, Ordering::Relaxed);
         let (est_flow_ms, est_warp_ms) = estimate_uhd630_budget_ms(width, height, hierarchical);
         tracing::info!(
             adapter = %adapter_name,
             vendor = format_args!("{:#06x}", vendor_id),
+            transfer = if same_gpu { "zero-copy-vram" } else { "pcie-readback" },
             multiplier,
             width,
             height,
@@ -1333,8 +1447,10 @@ impl IgpuBridge {
             height,
             format,
             row_pitch,
+            same_gpu,
             target,
             slots,
+            vram_slots,
             next_slot: 0,
             rx_fence,
             pace_event,
@@ -1342,7 +1458,7 @@ impl IgpuBridge {
             handoff_q,
             completed_slots,
             shared,
-            handoff_thread: Some(handoff_thread),
+            handoff_thread,
             igpu_thread: Some(igpu_thread),
         })
     }
@@ -1375,12 +1491,19 @@ impl IgpuBridge {
             }
         }
         self.target = make_rx_target(&host.device, width, height, format)?;
-        let (row_pitch, slots) = make_readback_slots(&host.device, width, height)?;
+        if self.same_gpu {
+            self.vram_slots = make_vram_slots(&host.device, width, height, format)?;
+            self.row_pitch = 0;
+            self.slots.clear();
+        } else {
+            let (row_pitch, slots) = make_readback_slots(&host.device, width, height)?;
+            self.row_pitch = row_pitch;
+            self.slots = slots;
+            self.vram_slots.clear();
+        }
         self.width = width;
         self.height = height;
         self.format = format;
-        self.row_pitch = row_pitch;
-        self.slots = slots;
         self.next_slot = 0;
         {
             let mut flags = self.completed_slots.lock().unwrap_or_else(|e| e.into_inner());
@@ -1396,13 +1519,19 @@ impl IgpuBridge {
     }
 
     /// Reclaims completed slots and records a non-blocking copy from `target` (`COPY_DEST` -> `COPY_SOURCE` -> `COMMON`)
-    /// into a free `READBACK` slot. Returns `Some(slot_idx)` if a slot was queued.
+    /// into a free VRAM slot (zero-copy same-GPU) or `READBACK` slot (dual-GPU). Returns `Some(slot_idx)` if queued.
     pub(crate) fn record_readback(&mut self, list: &ID3D12GraphicsCommandList) -> Option<usize> {
         {
             let mut flags = self.completed_slots.lock().unwrap_or_else(|e| e.into_inner());
             for (idx, done) in flags.iter_mut().enumerate() {
                 if *done {
-                    self.slots[idx].in_use = false;
+                    if self.same_gpu {
+                        if let Some(s) = self.vram_slots.get_mut(idx) {
+                            s.in_use = false;
+                        }
+                    } else if let Some(s) = self.slots.get_mut(idx) {
+                        s.in_use = false;
+                    }
                     *done = false;
                 }
             }
@@ -1410,13 +1539,50 @@ impl IgpuBridge {
         let mut chosen = None;
         for off in 0..READBACK_SLOTS {
             let idx = (self.next_slot + off) % READBACK_SLOTS;
-            if !self.slots[idx].in_use {
+            let busy = if self.same_gpu {
+                self.vram_slots.get(idx).is_none_or(|s| s.in_use)
+            } else {
+                self.slots.get(idx).is_none_or(|s| s.in_use)
+            };
+            if !busy {
                 chosen = Some(idx);
                 break;
             }
         }
         let idx = chosen?;
         self.next_slot = (idx + 1) % READBACK_SLOTS;
+        if self.same_gpu {
+            self.vram_slots[idx].in_use = true;
+            // SAFETY: valid VRAM textures on the same D3D12 device; zero PCIe/RAM traffic.
+            unsafe {
+                list.ResourceBarrier(&[
+                    transition(
+                        &self.target,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    ),
+                    transition(
+                        &self.vram_slots[idx].tex,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    ),
+                ]);
+                list.CopyResource(&self.vram_slots[idx].tex, &self.target);
+                list.ResourceBarrier(&[
+                    transition(
+                        &self.vram_slots[idx].tex,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_COMMON,
+                    ),
+                    transition(
+                        &self.target,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_COMMON,
+                    ),
+                ]);
+            }
+            return Some(idx);
+        }
         self.slots[idx].in_use = true;
         // SAFETY: valid target and readback buffer; caller puts `target` in `COPY_DEST`.
         unsafe {
@@ -1468,15 +1634,38 @@ impl IgpuBridge {
         }
     }
 
-    /// Signals `rx_fence` on `host.queue` and hands the queued slot to the background copy thread.
+    /// Signals `rx_fence` on `host.queue` and hands the queued slot to the FG worker (zero-copy VRAM or handoff thread).
     pub(crate) fn notify_submitted(&mut self, host: &Host, slot_idx: usize, hud_rect: [u32; 4]) {
         self.seq += 1;
         let fence_val = self.seq;
-        self.slots[slot_idx].fence_val = fence_val;
         // SAFETY: `host.queue()` and `self.rx_fence` belong to `host.device`.
         unsafe {
             let _ = host.queue().Signal(&self.rx_fence, fence_val);
         }
+        if self.same_gpu {
+            self.vram_slots[slot_idx].fence_val = fence_val;
+            let tex = SendRes(self.vram_slots[slot_idx].tex.clone());
+            let (mtx, cv) = &*self.shared;
+            let mut st = mtx.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(old) = st.latest.take()
+                && let Some(ov) = old.vram
+            {
+                let mut flags = self.completed_slots.lock().unwrap_or_else(|e| e.into_inner());
+                flags[ov.slot_idx] = true;
+            }
+            st.latest = Some(FramePacket {
+                width: self.width,
+                height: self.height,
+                row_pitch: 0,
+                format: self.format,
+                hud_rect,
+                bytes: Vec::new(),
+                vram: Some(VramPacket { tex, slot_idx, fence_val }),
+            });
+            cv.notify_one();
+            return;
+        }
+        self.slots[slot_idx].fence_val = fence_val;
         let mut st = self.handoff_q.inner.lock().unwrap_or_else(|e| e.into_inner());
         st.jobs.push(HandoffJob {
             slot_idx,
@@ -1818,6 +2007,9 @@ struct IgpuWorker {
     swap_chain: IDXGISwapChain3,
     tearing_chain: bool,
     tearing_present: bool,
+    same_gpu: bool,
+    rx_fence: Option<SendFence>,
+    completed_slots: Arc<Mutex<[bool; READBACK_SLOTS]>>,
     alloc: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     fence: ID3D12Fence,
@@ -2135,8 +2327,9 @@ unsafe fn record_upload_and_flow(
     parity: usize,
     has_prev: bool,
     hierarchical: bool,
+    vram_src: Option<&ID3D12Resource>,
 ) {
-    // SAFETY: caller ensures open list, idle resources, and valid mapped upload contents.
+    // SAFETY: caller ensures open list, idle resources, and valid source texture or mapped upload contents.
     unsafe {
         let curr_is_b = parity == 0;
         let curr_tex = if curr_is_b { &res.tex_b } else { &res.tex_a };
@@ -2146,28 +2339,33 @@ unsafe fn record_upload_and_flow(
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             D3D12_RESOURCE_STATE_COPY_DEST,
         )]);
-        let from = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: std::mem::transmute_copy(&res.upload),
-            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                    Offset: 0,
-                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                        Format: res.format,
-                        Width: res.width,
-                        Height: res.height,
-                        Depth: 1,
-                        RowPitch: res.row_pitch,
+        if let Some(src_tex) = vram_src {
+            // Zero-copy same-GPU VRAM->VRAM copy (src_tex starts in COMMON and decays back to COMMON).
+            list.CopyResource(curr_tex, src_tex);
+        } else {
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&res.upload),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: res.format,
+                            Width: res.width,
+                            Height: res.height,
+                            Depth: 1,
+                            RowPitch: res.row_pitch,
+                        },
                     },
                 },
-            },
-        };
-        let to = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: std::mem::transmute_copy(curr_tex),
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-        };
-        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            };
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(curr_tex),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        }
         list.ResourceBarrier(&[transition(
             curr_tex,
             D3D12_RESOURCE_STATE_COPY_DEST,
@@ -2369,6 +2567,7 @@ unsafe fn record_warp_draw(
     t: f32,
     hud_rect: [u32; 4],
     hierarchical: bool,
+    warp_scale: f32,
 ) {
     // SAFETY: caller ensures open list and `backs[back_idx]` in `RENDER_TARGET`.
     unsafe {
@@ -2392,6 +2591,7 @@ unsafe fn record_warp_draw(
             };
             list.SetGraphicsRootSignature(&hier.warp_root);
             list.SetPipelineState(&hier.warp_pso);
+            let warp_strength = (f32::from_bits(AGENT_WARP_STRENGTH_BITS.load(Ordering::Relaxed)) * warp_scale).clamp(0.0, 1.0);
             let c = [
                 t,
                 hud_x1,
@@ -2400,7 +2600,7 @@ unsafe fn record_warp_draw(
                 1.0f32 / res.flow_h as f32,
                 MAX_FLOW_UV_X,
                 MAX_FLOW_UV_Y,
-                0.0,
+                warp_strength,
             ];
             list.SetGraphicsRoot32BitConstants(0, 8, c.as_ptr().cast(), 0);
         } else {
@@ -2430,11 +2630,14 @@ impl IgpuWorker {
         width: u32,
         height: u32,
         format: DXGI_FORMAT,
+        rx_fence: Option<SendFence>,
+        completed_slots: Arc<Mutex<[bool; READBACK_SLOTS]>>,
     ) -> anyhow::Result<Self> {
-        // SAFETY: valid pre-built Intel D3D12 device/queue, HWND, and swap-chain creation.
+        // SAFETY: valid pre-built D3D12 device/queue, HWND, and swap-chain creation.
         unsafe {
             let device = prepared.device;
             let queue = prepared.queue;
+            let same_gpu = prepared.same_gpu;
             if prepared.format != format {
                 prepared.pipes.rebuild_warp_for_format(&device, format)?;
             }
@@ -2471,6 +2674,9 @@ impl IgpuWorker {
                 swap_chain,
                 tearing_chain: tearing,
                 tearing_present: tearing,
+                same_gpu,
+                rx_fence,
+                completed_slots,
                 alloc,
                 list,
                 fence,
@@ -2495,19 +2701,30 @@ impl IgpuWorker {
         }
     }
 
-    fn execute_and_wait(&mut self) {
+    fn execute_async(&mut self) {
         // SAFETY: command list was recorded on this thread.
         unsafe {
             let _ = self.list.Close();
             self.queue.ExecuteCommandLists(&[Some(self.list.cast::<ID3D12CommandList>().unwrap())]);
             self.fence_val += 1;
             let _ = self.queue.Signal(&self.fence, self.fence_val);
+        }
+    }
+
+    fn wait_fence(&mut self) {
+        // SAFETY: fence_val was signaled on `self.queue`.
+        unsafe {
             if self.fence.GetCompletedValue() < self.fence_val
                 && self.fence.SetEventOnCompletion(self.fence_val, self.event).is_ok()
             {
                 let _ = WaitForSingleObject(self.event, INFINITE);
             }
         }
+    }
+
+    fn execute_and_wait(&mut self) {
+        self.execute_async();
+        self.wait_fence();
     }
 
     fn handle_resize(&mut self, width: u32, height: u32, format: DXGI_FORMAT) -> anyhow::Result<()> {
@@ -2541,10 +2758,19 @@ impl IgpuWorker {
     }
 
     fn upload_and_estimate_flow(&mut self, pkt: &FramePacket) {
-        let len = (pkt.row_pitch as usize * pkt.height as usize).min(self.res.row_pitch as usize * self.res.height as usize);
-        // SAFETY: mapped upload buffer fits frame size cleanly.
+        // SAFETY: either zero-copy VRAM source (GPU fence-synced) or mapped upload buffer fits frame size.
         unsafe {
-            std::ptr::copy_nonoverlapping(pkt.bytes.as_ptr(), self.res.upload_ptr, len);
+            let vram_src = if let Some(vp) = &pkt.vram {
+                if let Some(ref rx_fence) = self.rx_fence {
+                    let _ = self.queue.Wait(&rx_fence.0, vp.fence_val);
+                }
+                Some(&vp.tex.0)
+            } else {
+                let len = (pkt.row_pitch as usize * pkt.height as usize)
+                    .min(self.res.row_pitch as usize * self.res.height as usize);
+                std::ptr::copy_nonoverlapping(pkt.bytes.as_ptr(), self.res.upload_ptr, len);
+                None
+            };
             let _ = self.alloc.Reset();
             let _ = self.list.Reset(&self.alloc, None);
             // Flip parity so `curr` becomes previous and the newly uploaded slot becomes `curr`.
@@ -2558,11 +2784,17 @@ impl IgpuWorker {
                 self.parity,
                 self.has_prev,
                 self.hierarchical,
+                vram_src,
             );
         }
         self.execute_and_wait();
+        if let Some(vp) = &pkt.vram {
+            let mut flags = self.completed_slots.lock().unwrap_or_else(|e| e.into_inner());
+            flags[vp.slot_idx] = true;
+        }
         if self.hierarchical && self.has_prev {
             self.motion_px = self.read_motion_px();
+            LAST_MOTION_PX_BITS.store(self.motion_px.to_bits(), Ordering::Relaxed);
         }
     }
 
@@ -2594,7 +2826,7 @@ impl IgpuWorker {
         *lens.select_nth_unstable_by(mid, f32::total_cmp).1
     }
 
-    fn present_frame(&mut self, t: f32, hud_rect: [u32; 4]) {
+    fn present_frame(&mut self, t: f32, hud_rect: [u32; 4], warp_scale: f32) {
         // SAFETY: valid iGPU swapchain backbuffer and warp pipeline.
         unsafe {
             let idx = self.swap_chain.GetCurrentBackBufferIndex() as usize;
@@ -2617,6 +2849,7 @@ impl IgpuWorker {
                 t,
                 hud_rect,
                 self.hierarchical,
+                warp_scale,
             );
             self.list.ResourceBarrier(&[transition(
                 back,
@@ -2624,8 +2857,8 @@ impl IgpuWorker {
                 D3D12_RESOURCE_STATE_PRESENT,
             )]);
         }
-        self.execute_and_wait();
-        // SAFETY: valid DXGI swapchain.
+        self.execute_async();
+        // SAFETY: valid DXGI swapchain; Present runs strictly after ExecuteCommandLists on `self.queue`.
         unsafe {
             let mut present_ok = self
                 .swap_chain
@@ -2656,6 +2889,7 @@ impl IgpuWorker {
                 }
             }
         }
+        self.wait_fence();
     }
 
     fn run(&mut self, shared: Arc<(Mutex<SharedState>, Condvar)>) {
@@ -2682,8 +2916,13 @@ impl IgpuWorker {
             if (pkt.width, pkt.height, pkt.format) != (self.res.width, self.res.height, self.res.format) {
                 if let Err(e) = self.handle_resize(pkt.width, pkt.height, pkt.format) {
                     tracing::warn!(%e, "iGPU swap chain match-resize failed");
-                    let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
-                    st.recycle = Some(pkt.bytes);
+                    if let Some(vp) = &pkt.vram {
+                        let mut flags = self.completed_slots.lock().unwrap_or_else(|e| e.into_inner());
+                        flags[vp.slot_idx] = true;
+                    } else {
+                        let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                        st.recycle = Some(pkt.bytes);
+                    }
                     continue;
                 }
             }
@@ -2697,24 +2936,40 @@ impl IgpuWorker {
 
             let hud_rect = pkt.hud_rect;
             self.upload_and_estimate_flow(&pkt);
-            {
+            if !self.same_gpu && !pkt.bytes.is_empty() {
                 let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
                 st.recycle = Some(pkt.bytes);
             }
 
             if !self.has_prev {
-                self.present_frame(1.0, hud_rect);
+                self.present_frame(1.0, hud_rect, 1.0);
                 self.has_prev = true;
                 continue;
             }
 
-            let multiplier = match LIVE_MULTIPLIER.load(Ordering::Relaxed) {
+            let mut multiplier = match LIVE_MULTIPLIER.load(Ordering::Relaxed) {
                 0 => self.multiplier,
                 asked => asked.min(self.multiplier),
             };
-            let step_wait = (ewma_dt / multiplier).min(Duration::from_millis(140));
-            // A fast camera turn: the real frame alone (see `fast_motion_px`).
+            let agent_cap = AGENT_FG_CAP.load(Ordering::Relaxed);
+            if agent_cap > 0 {
+                multiplier = multiplier.min(agent_cap);
+            }
+            // Mouse-friendly camera-turn curve:
+            // - Walking/running/driving straight (< 34 px): full 3x/4x interpolation.
+            // - Active mouse camera pan (34 px .. fast_px): step smoothly to 2x (halves input holdback lag
+            //   while avoiding a jarring drop to 12 FPS) and ease warp_scale down so silhouettes never melt.
+            // - Extreme whip-pan (> fast_px): 1x real frame only.
             let fast = self.fast_px > 0.0 && self.motion_px > self.fast_px;
+            let pan_2x = !fast && multiplier >= 3 && self.motion_px > 34.0;
+            let pan_3x = !fast && !pan_2x && multiplier >= 4 && self.motion_px > 20.0;
+            // Clean-pan curve: full warp up to 16 px, fades to 0 at 60 px (mouse pans show
+            // near-real frames only, no silhouette stretching).
+            let warp_scale = if self.motion_px <= 16.0 {
+                1.0
+            } else {
+                ((60.0 - self.motion_px) / (60.0 - 16.0)).clamp(0.0, 1.0)
+            };
             if multiplier > 1 {
                 if fast {
                     self.fast_skipped += 1;
@@ -2731,21 +2986,46 @@ impl IgpuWorker {
                 self.fast_made = 0;
                 self.fast_log = Instant::now();
             }
-            let multiplier = if fast { 1 } else { multiplier };
+            let multiplier = if fast {
+                1
+            } else if pan_2x {
+                2
+            } else if pan_3x {
+                3
+            } else {
+                multiplier
+            };
             for step in 1..multiplier {
                 let t = step as f32 / multiplier as f32;
-                self.present_frame(t, hud_rect);
+                self.present_frame(t, hud_rect, warp_scale);
+                // Deadline-based pacing anchored at frame arrival (`now`): subtracts flow & warp
+                // execution time so Same-GPU 3x does not drop step 2 and delivers full 3x FPS.
+                let target_ms = (ewma_dt.as_secs_f64() * f64::from(step) / f64::from(multiplier))
+                    .min(0.140 * f64::from(step));
+                let deadline = now + Duration::from_secs_f64(target_ms);
+                let wait = deadline.saturating_duration_since(Instant::now());
                 let (mtx, cv) = &*shared;
                 let st = mtx.lock().unwrap_or_else(|e| e.into_inner());
-                if st.latest.is_some() || st.stopped {
+                if st.stopped {
                     break;
                 }
-                let (guard, _) = cv.wait_timeout(st, step_wait).unwrap_or_else(|e| e.into_inner());
-                if guard.latest.is_some() || guard.stopped {
-                    break;
+                if st.latest.is_some() {
+                    // During active mouse camera pans (`motion_px > 28`), never hold back a newly
+                    // arrived real frame: display it immediately so mouse aiming feels responsive.
+                    if !self.same_gpu || self.motion_px > 28.0 || now.elapsed() > ewma_dt + Duration::from_millis(25) {
+                        break;
+                    }
+                    // New real frame is waiting: skip any sleep and emit next frame immediately.
+                    continue;
+                }
+                if wait >= Duration::from_millis(1) {
+                    let (guard, _) = cv.wait_timeout(st, wait).unwrap_or_else(|e| e.into_inner());
+                    if guard.latest.is_some() || guard.stopped {
+                        break;
+                    }
                 }
             }
-            self.present_frame(1.0, hud_rect);
+            self.present_frame(1.0, hud_rect, 1.0);
         }
     }
 }
@@ -2761,7 +3041,8 @@ mod tests {
         assert_eq!(parse_multiplier(Some("1")), 0);
         assert_eq!(parse_multiplier(Some("2")), 2);
         assert_eq!(parse_multiplier(Some(" 3 ")), 3);
-        assert_eq!(parse_multiplier(Some("6")), 3);
+        assert_eq!(parse_multiplier(Some("4")), 4);
+        assert_eq!(parse_multiplier(Some("6")), 4);
         assert!(parse_flow_mode(None));
         assert!(parse_flow_mode(Some("1")));
         assert!(!parse_flow_mode(Some("0")));
@@ -3142,6 +3423,7 @@ mod tests {
                     self.parity,
                     false,
                     hierarchical,
+                    None,
                 );
                 self.submit_and_wait();
 
@@ -3159,6 +3441,7 @@ mod tests {
                     self.parity,
                     true,
                     hierarchical,
+                    None,
                 );
                 let flow_ms = self.submit_and_wait();
 
@@ -3181,6 +3464,7 @@ mod tests {
                     t,
                     [0; 4],
                     hierarchical,
+                    1.0,
                 );
                 self.list.ResourceBarrier(&[transition(
                     &self.res.backs[0],
