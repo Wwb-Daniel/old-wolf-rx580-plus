@@ -1,20 +1,20 @@
 //! Clean-room Rust surgical recompilation of hot render-thread descriptor &
 //! material binding functions (`game_scarlett_master.exe` 1.0.2.1):
 //!
-//! - `vic_BindShaderMaterialParams` (`+0x4da8bd0`, 568 B — #4 hottest self on
+//! - `vic_BindShaderMaterialParams` (`+0x4da8bd0`, 568 B â€” #4 hottest self on
 //!   render threads): inlines texture handle resolution (`+0x4ee12a0`), base
 //!   offset subtraction (`+0x4da8e10`), 4-byte root-constant updates
 //!   (`+0x4da1210` / `+0x4e89080`), dynamic CBV record emission
-//!   (`+0x4da8e30` → `+0x4da8e40` → `+0x4da8e70`), and null-slot fast paths for
+//!   (`+0x4da8e30` â†’ `+0x4da8e40` â†’ `+0x4da8e70`), and null-slot fast paths for
 //!   `+0x4da8e20` (`+0x6b10`) and `+0x4d9dcb0` (`+0x4430`).
-//! - `vic_ClearBoundDescriptorSlots` (`+0x4da9ec0`, 129 B — 908 self on render
+//! - `vic_ClearBoundDescriptorSlots` (`+0x4da9ec0`, 129 B â€” 908 self on render
 //!   threads): scans the contiguous 18 KiB pointer array `0xdb40..0x12180`
-//!   (2,248 pointers = 562 × 32-byte AVX2 vectors) with `_mm256_testz_si256`
+//!   (2,248 pointers = 562 Ã— 32-byte AVX2 vectors) with `_mm256_testz_si256`
 //!   instead of 2,248 scalar qword loads + branches.
-//! - `vic_BindGraphicsDescriptorTables` (`+0x248c2a0`, 1,027 B — 4,293 incl on
-//!   render threads) & `vic_BindComputeDescriptorTables` (`+0x248c6b0`, 935 B —
-//!   978 incl): collapses the 7-hop thunk chain (`+0x2484aa0` → `+0x4d9f400` →
-//!   `+0x4d9f410` → `+0x4d9f450` → `+0x49a0` → `+0x4d9d990` → `+0x4d9d9a0`)
+//! - `vic_BindGraphicsDescriptorTables` (`+0x248c2a0`, 1,027 B â€” 4,293 incl on
+//!   render threads) & `vic_BindComputeDescriptorTables` (`+0x248c6b0`, 935 B â€”
+//!   978 incl): collapses the 7-hop thunk chain (`+0x2484aa0` â†’ `+0x4d9f400` â†’
+//!   `+0x4d9f410` â†’ `+0x4d9f450` â†’ `+0x49a0` â†’ `+0x4d9d990` â†’ `+0x4d9d9a0`)
 //!   into an inline Rust `bump_alloc_fast_inner` fast path, and invokes
 //!   `tables::fill_graphics_direct` / `tables::fill_compute_direct` directly in
 //!   Rust with zero detour round-trips.
@@ -37,9 +37,6 @@ pub const BIND_GFX_TABLES_ALT_RVA: usize = 0x003_2130;
 pub const BIND_DRAW_VERTEX_STREAMS_RVA: usize = 0x003_3cc0;
 pub const INDIRECT_DRAW_DISPATCH_RVA: usize = 0x4e3_3e10;
 pub const INDIRECT_DRAW_OFFSET_RVA: usize = 0x555_e800;
-pub const SET_CBV_DESC_RVA: usize = 0x4da_8e70;
-pub const SET_TLS_RENDER_FLAG_RVA: usize = 0x4da_7510;
-pub const SET_TLS_RENDER_CTX_RVA: usize = 0x4da_7470;
 
 // Callees & globals verified against Ghidra + PE disassembly.
 const HEAP_BASE_PTR_RVA: usize = 0x75d_f140;
@@ -76,28 +73,6 @@ const MAP_VERTEX_SLOT_TABLE_RVA: usize = 0x61e_0270;
 const DUMMY_VB_GLOBAL_RVA: usize = 0x9ab_3b70;
 const DUMMY_VB_INIT_RVA: usize = 0x43a_4ab0;
 const ROOT_CBV0_REMAP_BASE_RVA: usize = 0x9e1_dac0;
-
-// Callees & globals for `vic_SetTlsRenderFlag` (`+0x4da7510`) and
-// `vic_SetTlsRenderContext` (`+0x4da7470`).
-const TLS_RENDER_FLAG_GLOBAL_RVA: usize = 0x909_0628;
-const TLS_RENDER_CTX_FAST_VFN_RVA: usize = 0x55c_8f00;
-const TLS_RENDER_CTX_FAST_VAL_RVA: usize = 0x997_5278;
-
-pub(crate) const SET_CBV_DESC_PROLOGUE: &[u8] = &[
-    0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x38, 0x0f, 0xb7, 0xfa, 0x89, 0xd6, 0x48, 0x8b,
-    0x94, 0x24, 0x80, 0x00,
-];
-
-pub(crate) const SET_TLS_RENDER_FLAG_PROLOGUE: &[u8] = &[
-    0x53, 0x48, 0x83, 0xec, 0x20, 0x8b, 0x05, 0x11, 0x16, 0x06, 0x02, 0x65, 0x48, 0x8b, 0x14, 0x25,
-    0x58, 0x00, 0x00, 0x00,
-];
-
-/// Stops right before `mov rcx, gs:[0x58]` at `+0x4da7483`.
-pub(crate) const SET_TLS_RENDER_CTX_PROLOGUE: &[u8] = &[
-    0x56, 0x48, 0x83, 0xec, 0x20, 0xf7, 0xc2, 0x00, 0x04, 0x00, 0x00, 0x75, 0x37, 0x8b, 0x05, 0xa9,
-    0x16, 0x06, 0x02,
-];
 const ROOT_CBV0_REMAP_SIZE_RVA: usize = 0x9e1_dac8;
 const ROOT_CBV0_REMAP_DST_RVA: usize = 0x9e1_dad0;
 
@@ -204,7 +179,7 @@ unsafe fn write_dynamic_cbv_gfx(
     }
 }
 
-/// Fast-path for `+0x4da8e20` → `+0x6b10`: skips the call entirely when the
+/// Fast-path for `+0x4da8e20` â†’ `+0x6b10`: skips the call entirely when the
 /// tracked slot at `ctx + 0xdb40 + slot * 8` is already zero.
 #[inline(always)]
 unsafe fn clear_tracked_cbv_slot(ctx: *mut u8, slot: usize, base: usize) {
@@ -217,7 +192,7 @@ unsafe fn clear_tracked_cbv_slot(ctx: *mut u8, slot: usize, base: usize) {
     }
 }
 
-/// Fast-path for `+0x4d9dcb0` → `+0x4430`: skips the call entirely when the
+/// Fast-path for `+0x4d9dcb0` â†’ `+0x4430`: skips the call entirely when the
 /// tracked slot at `ctx + 0xe800 + slot * 8` is already zero.
 #[inline(always)]
 unsafe fn clear_tracked_srv_slot(ctx: *mut u8, slot: usize, base: usize) {
@@ -276,7 +251,7 @@ unsafe fn bind_shader_material_params_inner(
             let rel = buf_ptr.wrapping_sub(heap_base) as u32;
             let slot = (b0 & 0x7f) as usize;
 
-            // Inlined `+0x4da1210` (b0 >= 0) / `+0x4e89080` → `+0x4e89380` (b0 < 0), 1 dword.
+            // Inlined `+0x4da1210` (b0 >= 0) / `+0x4e89080` â†’ `+0x4e89380` (b0 < 0), 1 dword.
             let dst_off = if (b0 & 0x80) == 0 { 0x47a48 } else { 0x475a0 };
             let dst = ctx.add(dst_off + slot * 4) as *mut u32;
             if *dst != rel {
@@ -1233,7 +1208,7 @@ pub extern "win64" fn recomp_bind_draw_vertex_streams(geom: *const u8, mask_ptr:
 
 // ---------------------------------------------------------------------------
 // 4. `vic_IndirectDrawDispatch` (`+0x4e33e10`) &
-//    `vic_IndirectDrawOffset` (`+0x555e800`) — hot render-thread ExecuteIndirect
+//    `vic_IndirectDrawOffset` (`+0x555e800`) â€” hot render-thread ExecuteIndirect
 //    frontends (#5 & #11 on render threads).
 
 type DirtyCbFn = unsafe extern "win64" fn(*mut u8, u64, usize);
@@ -1357,127 +1332,6 @@ pub extern "win64" fn recomp_indirect_draw_offset(ctx: *mut u8, ptr: u64) {
 // Installation.
 
 #[cfg(windows)]
-/// Core implementation of `vic_SetConstantBufferDesc` (`+0x4da8e70`).
-///
-/// Updates a dynamic constant-buffer slot entry (`ctx + slot*64 - 0xb340`),
-/// writes its 128-bit RDNA2 `V#` buffer descriptor directly when the device's
-/// slow-path flag (`dev + 0x18`) is zero (else invokes `CreateConstantBufferView`
-/// via vtable `+0x88`), sets the stage dirty bit (`0x1000 << (slot_stage & 3)`),
-/// and records the slot pointer at `ctx + slot*8 - 0xd240`.
-#[inline(always)]
-unsafe fn set_constant_buffer_desc_inner(
-    ctx: *mut u8,
-    slot_stage: u32,
-    gpu_base: u64,
-    offset: u32,
-    size_bytes: u64,
-    dev_ptr: *const u8,
-) {
-    #[repr(C)]
-    struct CbViewDesc {
-        gpu_addr: u64,
-        size_in_bytes: u32,
-    }
-    type CreateCbvFn = unsafe extern "win64" fn(*const u8, *const CbViewDesc, *mut u64);
-
-    // SAFETY: verified instruction-for-instruction against `+0x4da8e70..+0x4da8f68`.
-    unsafe {
-        let slot = ((slot_stage & 0xFFFF) >> 2) as usize;
-        let desc_entry = ctx.wrapping_sub(0xb340).wrapping_add(slot << 6);
-
-        (desc_entry.add(0x08) as *mut u32).write((size_bytes >> 4) as u32);
-        let flags_ptr = desc_entry.add(0x0c) as *mut u32;
-        let flags = (flags_ptr.read() & 0xffff_f000) | 0x10;
-        (desc_entry.add(0x0c) as *mut u16).write(flags as u16);
-        (desc_entry.add(0x14) as *mut u32).write(offset);
-        (desc_entry.add(0x20) as *mut u64).write(0);
-
-        let gpu_addr = gpu_base.wrapping_add(u64::from(offset));
-        let size_plus15 = (size_bytes as u32).wrapping_add(15);
-        let out_desc = (desc_entry.add(0x38) as *const *mut u64).read();
-
-        if *dev_ptr.add(0x18) == 0 {
-            out_desc.write(gpu_addr.wrapping_add(0x0010_0000_0000_0000u64));
-            out_desc
-                .add(1)
-                .write(0x0002_403c_0000_0000u64 | u64::from(size_plus15 >> 4));
-        } else {
-            let desc = CbViewDesc {
-                gpu_addr,
-                size_in_bytes: size_plus15 & !15,
-            };
-            let vtbl = *(dev_ptr as *const *const usize);
-            let create_cbv: CreateCbvFn = std::mem::transmute(*vtbl.add(0x88 / 8));
-            create_cbv(dev_ptr, &desc, out_desc);
-        }
-
-        let stage = slot_stage & 3;
-        let dirty_ptr = ctx.wrapping_sub(0x12760) as *mut u64;
-        dirty_ptr.write(dirty_ptr.read() | (0x1000u64 << stage));
-        (ctx.wrapping_sub(0xd240).wrapping_add(slot * 8) as *mut *mut u8).write(desc_entry);
-    }
-}
-
-pub extern "win64" fn recomp_set_constant_buffer_desc(
-    ctx: *mut u8,
-    slot_stage: u32,
-    gpu_base: u64,
-    offset: u32,
-    size_bytes: u64,
-) {
-    let base = IMAGE_BASE.load(Relaxed);
-    // SAFETY: `DEVICE_PTR_RVA` is the title's global D3D12 device pointer.
-    unsafe {
-        let dev_ptr = *((base + DEVICE_PTR_RVA) as *const *const u8);
-        set_constant_buffer_desc_inner(ctx, slot_stage, gpu_base, offset, size_bytes, dev_ptr);
-    }
-}
-
-/// Recompiled `vic_SetTlsRenderFlag` (`+0x4da7510`, 84 B): collapses 2
-/// `gs:[0x58]` TLS redirect thunks into 1 inline TLS block read.
-pub extern "win64" fn recomp_set_tls_render_flag(flag: u8) {
-    let base = IMAGE_BASE.load(Relaxed);
-    // SAFETY: verified instruction-for-instruction against `+0x4da7510..+0x4da7564`.
-    unsafe {
-        let tls = super::sync::current_title_tls_block();
-        if tls.add(0x08).read() == 0 {
-            let init: LazyTlsInitFn = std::mem::transmute(base + TLS_LAZY_INIT_RVA);
-            init();
-        }
-        let val = if flag != 0 { base + TLS_RENDER_FLAG_GLOBAL_RVA } else { 0 };
-        (tls.add(0x1400) as *mut usize).write(val);
-    }
-}
-
-/// Recompiled `vic_SetTlsRenderContext` (`+0x4da7470`, 135 B): collapses 3
-/// `gs:[0x58]` TLS redirect thunks into 1 inline TLS block read + devirtualized
-/// fast path for `base + 0x55c8f00`.
-pub extern "win64" fn recomp_set_tls_render_context(obj: *const *const usize, flags: u32) {
-    type GetCtxFn = unsafe extern "win64" fn(*const *const usize) -> usize;
-    let base = IMAGE_BASE.load(Relaxed);
-    // SAFETY: verified instruction-for-instruction against `+0x4da7470..+0x4da74f7`.
-    unsafe {
-        let val = if flags & 0x400 != 0 {
-            let vtbl = obj.read();
-            let vfn = vtbl.add(0x80 / 8).read();
-            if vfn == base + TLS_RENDER_CTX_FAST_VFN_RVA {
-                base + TLS_RENDER_CTX_FAST_VAL_RVA
-            } else {
-                let f: GetCtxFn = std::mem::transmute(vfn);
-                f(obj)
-            }
-        } else {
-            0
-        };
-        let tls = super::sync::current_title_tls_block();
-        if tls.add(0x08).read() == 0 {
-            let init: LazyTlsInitFn = std::mem::transmute(base + TLS_LAZY_INIT_RVA);
-            init();
-        }
-        (tls.add(0x1400) as *mut usize).write(val);
-    }
-}
-
 pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool) -> usize {
     IMAGE_BASE.store(base, Relaxed);
 
@@ -1529,24 +1383,6 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             offset: INDIRECT_DRAW_OFFSET_RVA,
             prologue: INDIRECT_DRAW_OFFSET_PROLOGUE,
             replacement: recomp_indirect_draw_offset as *const () as usize,
-        },
-        FunctionTarget {
-            name: "vic_SetConstantBufferDesc",
-            offset: SET_CBV_DESC_RVA,
-            prologue: SET_CBV_DESC_PROLOGUE,
-            replacement: recomp_set_constant_buffer_desc as *const () as usize,
-        },
-        FunctionTarget {
-            name: "vic_SetTlsRenderFlag",
-            offset: SET_TLS_RENDER_FLAG_RVA,
-            prologue: SET_TLS_RENDER_FLAG_PROLOGUE,
-            replacement: recomp_set_tls_render_flag as *const () as usize,
-        },
-        FunctionTarget {
-            name: "vic_SetTlsRenderContext",
-            offset: SET_TLS_RENDER_CTX_RVA,
-            prologue: SET_TLS_RENDER_CTX_PROLOGUE,
-            replacement: recomp_set_tls_render_context as *const () as usize,
         },
     ];
 
@@ -1605,21 +1441,6 @@ mod tests {
 
         RELEASED.lock().unwrap().clear();
         #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avx512f") {
-            unsafe { clear_slots_avx512(ctx, record_release) };
-            let got = RELEASED.lock().unwrap().clone();
-            let expected: Vec<usize> = (0..indices.len()).map(|k| 0x1000 + k).collect();
-            assert_eq!(got, expected);
-            for i in 0..CLEAR_SLOTS_COUNT {
-                assert_eq!(unsafe { base_ptr.add(i).read() }, 0);
-            }
-            // Refill for AVX2 pass too.
-            for (k, &idx) in indices.iter().enumerate() {
-                unsafe { base_ptr.add(idx).write(0x1000 + k) };
-            }
-            RELEASED.lock().unwrap().clear();
-        }
-        #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             unsafe { clear_slots_avx2(ctx, record_release) };
         } else {
@@ -1634,6 +1455,78 @@ mod tests {
         }
     }
 
+    static RELEASED_AVX512: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+    unsafe extern "win64" fn record_release_avx512(_ctx: *mut u8, val: usize) {
+        RELEASED_AVX512.lock().unwrap().push(val);
+    }
+
+    /// AVX-512 equivalence: the 8-pointers-per-`_mm512_loadu_si512` path must
+    /// release slots in exactly the same ascending order as AVX2/scalar and
+    /// invalidate all slots.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn clear_slots_avx512_matches_scalar_exact_order_and_zero_all() {
+        if !std::arch::is_x86_feature_detected!("avx512f") {
+            eprintln!("skipping clear_slots_avx512 equivalence test: CPU lacks avx512f");
+            return;
+        }
+        let mut ctx_words = vec![0u64; (CLEAR_SLOTS_END + 64) / 8];
+        let ctx = ctx_words.as_mut_ptr() as *mut u8;
+        let base_ptr = unsafe { ctx.add(CLEAR_SLOTS_START) as *mut usize };
+        // Spans a fully-populated 8-lane group (40..=47), adjacent lanes, a
+        // sparse middle region and the very last slot.
+        let indices = [
+            0usize,
+            3,
+            4,
+            17,
+            40,
+            41,
+            42,
+            43,
+            44,
+            45,
+            46,
+            47,
+            407,
+            408,
+            1025,
+            CLEAR_SLOTS_COUNT - 1,
+        ];
+        let expected: Vec<usize> = (0..indices.len()).map(|k| 0x1000 + k).collect();
+        let refill = |base_ptr: *mut usize| {
+            for (k, &idx) in indices.iter().enumerate() {
+                unsafe { base_ptr.add(idx).write(0x1000 + k) };
+            }
+        };
+
+        // Scalar reference order.
+        refill(base_ptr);
+        RELEASED_AVX512.lock().unwrap().clear();
+        unsafe { clear_slots_scalar(ctx, record_release_avx512) };
+        let scalar_released = RELEASED_AVX512.lock().unwrap().clone();
+        assert_eq!(scalar_released, expected, "scalar release order");
+        for i in 0..CLEAR_SLOTS_COUNT {
+            assert_eq!(unsafe { base_ptr.add(i).read() }, 0);
+        }
+
+        // AVX-512 must reproduce the exact same order and invalidation.
+        refill(base_ptr);
+        RELEASED_AVX512.lock().unwrap().clear();
+        unsafe { clear_slots_avx512(ctx, record_release_avx512) };
+        let avx512_released = RELEASED_AVX512.lock().unwrap().clone();
+        assert_eq!(avx512_released, expected, "avx512 release order");
+        for i in 0..CLEAR_SLOTS_COUNT {
+            assert_eq!(unsafe { base_ptr.add(i).read() }, 0);
+        }
+
+        // A second pass over the already-zeroed array must release nothing.
+        RELEASED_AVX512.lock().unwrap().clear();
+        unsafe { clear_slots_avx512(ctx, record_release_avx512) };
+        assert!(RELEASED_AVX512.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn gfx_packet_hdr_adjustment_matches_title_rules() {
         // Below 0xe100 with stage flag bits (&3) set -> +0x400.
@@ -1645,32 +1538,5 @@ mod tests {
         // At or above 0xe100 -> no +0x400 even with stage flags set.
         assert_eq!(adjust_gfx_packet_hdr(0xc000_e100, 0, 3), 0xc000_e100);
         assert_eq!(adjust_gfx_packet_hdr(0xc000_e000, 0x100, 3), 0xc000_e100);
-    }
-
-    #[test]
-    fn set_constant_buffer_desc_writes_rdna2_vsharp_and_dirty_mask() {
-        let mut backing = vec![0u8; 0x20000];
-        let ctx = unsafe { backing.as_mut_ptr().add(0x14000) };
-        let mut out_desc = [0u64; 2];
-        let dev = [0u8; 0x40]; // dev[0x18] == 0 -> direct RDNA2 V# fast path
-
-        let slot = 3usize;
-        let stage = 2u32;
-        let slot_stage = ((slot as u32) << 2) | stage;
-        let desc_entry = ctx.wrapping_sub(0xb340).wrapping_add(slot << 6);
-        unsafe {
-            (desc_entry.add(0x0c) as *mut u32).write(0xabcd_0fff);
-            (desc_entry.add(0x38) as *mut *mut u64).write(out_desc.as_mut_ptr());
-            set_constant_buffer_desc_inner(ctx, slot_stage, 0x1_0000_0000, 0x200, 0x110, dev.as_ptr());
-
-            assert_eq!((desc_entry.add(0x08) as *const u32).read(), 0x11);
-            assert_eq!((desc_entry.add(0x0c) as *const u16).read(), 0x0010);
-            assert_eq!((desc_entry.add(0x14) as *const u32).read(), 0x200);
-            assert_eq!((desc_entry.add(0x20) as *const u64).read(), 0);
-            assert_eq!(out_desc[0], 0x0010_0001_0000_0200);
-            assert_eq!(out_desc[1], 0x0002_403c_0000_0011);
-            assert_eq!((ctx.wrapping_sub(0x12760) as *const u64).read(), 0x1000u64 << stage);
-            assert_eq!((ctx.wrapping_sub(0xd240).wrapping_add(slot * 8) as *const *mut u8).read(), desc_entry);
-        }
     }
 }

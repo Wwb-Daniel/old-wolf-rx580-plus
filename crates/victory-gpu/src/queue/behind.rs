@@ -699,7 +699,9 @@ impl Work for Job {
                 #[cfg(feature = "diagnostics")]
                 crate::capture::op(queue, || format!("RUN submission of {} lists (its thread's)", order.len()));
                 match crate::host::host() {
-                    Some(host) => host.execute_parts_stamped(lists, order, &[], (stamp > 0).then_some(stamp)),
+                    Some(host) => crate::host::compute_queue::with_title_kind(crate::queue::queue_kind(queue), || {
+                        host.execute_parts_stamped(lists, order, &[], (stamp > 0).then_some(stamp));
+                    }),
                     None => drop(lists),
                 }
                 QUEUED.fetch_sub(1, Relaxed);
@@ -711,7 +713,9 @@ impl Work for Job {
                     format!("RUN {} parts of submissions in one, {} lists (its thread's)", 1 + parts.len(), order.len())
                 });
                 match crate::host::host() {
-                    Some(host) => host.execute_parts_stamped(lists, order, &parts, (stamp > 0).then_some(stamp)),
+                    Some(host) => crate::host::compute_queue::with_title_kind(crate::queue::queue_kind(queue), || {
+                        host.execute_parts_stamped(lists, order, &parts, (stamp > 0).then_some(stamp));
+                    }),
                     None => drop(lists),
                 }
                 // (A part that had no list is one all the same.)

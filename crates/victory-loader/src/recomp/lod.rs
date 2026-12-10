@@ -1,7 +1,7 @@
 //! Clean-room Rust surgical recompilation of RAGE's hot LOD scale & multiplier
 //! lookup functions (`game_scarlett_master.exe` 1.0.2.1):
 //!
-//! - `vic_ComputeLodScale` (`+0x5070530`, 104 B — #15 hottest self across the
+//! - `vic_ComputeLodScale` (`+0x5070530`, 104 B â€” #15 hottest self across the
 //!   entire binary): flattens 4 nested calls (`+0x4ef3620`, `+0x4e67210`,
 //!   `+0x4e67250`, `+0x1a7930`) plus 3 `tls::redirect` thunk calls (7 calls
 //!   total) and constant-folds category `0x23` into one inline TLS read + 4 FP

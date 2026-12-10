@@ -32,6 +32,10 @@ pub(crate) struct QueueDesc {
 }
 
 /// The title reads the list type right after the header.
+pub(crate) fn queue_kind(this: usize) -> Option<u32> {
+    (this != 0).then(|| queue(this as This).kind)
+}
+
 #[repr(C)]
 struct Queue {
     object: Object,
@@ -162,7 +166,9 @@ fn submit_cut(this: This, lists: &[This]) {
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
         let (taken, order) = crate::list::detach(&lists[..first]);
-        host.execute_late(taken, order);
+        crate::host::compute_queue::with_title_kind(Some(queue(this).kind), || {
+            host.execute_late(taken, order);
+        });
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()
@@ -385,7 +391,9 @@ pub(crate) fn release_held(all: bool) {
                         {
                             // Not waited for: the host keeps the lists
                             // until they are settled.
-                            host.execute_late(lists, order);
+                            crate::host::compute_queue::with_title_kind(queue_kind(q), || {
+                                host.execute_late(lists, order);
+                            });
                         } else {
                             let ran = {
                                 let runs: Vec<&crate::host::HostList> =

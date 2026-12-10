@@ -22,6 +22,8 @@ pub mod modules;
 pub mod mousehook;
 mod registry;
 pub mod runtime;
+#[cfg(windows)]
+pub mod wcdemand;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

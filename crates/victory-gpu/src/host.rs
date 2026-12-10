@@ -710,6 +710,7 @@ fn sweep() {
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
     crate::resource::compact();
+    crate::ramtrim::on_sweep();
     crate::descriptor::host::bump_view_cache_epoch();
 }
 
@@ -1364,6 +1365,7 @@ fn create() -> windows::core::Result<Host> {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
             ..Default::default()
         })?;
+        compute_queue::init(&device, &queue);
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtvs: ID3D12DescriptorHeap =
@@ -3730,6 +3732,7 @@ struct Handoff {
     prelude_batch_work: Vec<(usize, PreludePlan, Vec<crate::texture::PreludeUpload>)>,
     /// The swap chain the sender presents behind it ([`present_off_line`]).
     present: Option<IDXGISwapChain3>,
+    compute: Option<compute_queue::Ask>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; a handoff is touched by the
@@ -5200,6 +5203,7 @@ fn late_line(frames: f64) {
 
 pub(crate) mod aside;
 pub(crate) mod awake;
+pub(crate) mod compute_queue;
 mod card_steps;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
@@ -7466,12 +7470,7 @@ fn waited_part_indices(parts: &[(usize, bool)], shift: usize) -> Vec<usize> {
         // SAFETY: closed lists; the fence is ours, and its value was given
         // under the submission lock, in the order of this thread's sends.
         let signalled = unsafe {
-            let mut from = 0;
-            for to in cuts.into_iter().chain([h.lists.len()]) {
-                self.queue.ExecuteCommandLists(&h.lists[from..to]);
-                from = to;
-            }
-            self.queue.Signal(&self.fence, h.fence)
+            compute_queue::send(&self.queue, &self.fence, h.fence, &h.lists, &cuts, h.compute.as_ref())
         };
         crate::prep_parts::stop(crate::prep_parts::Part::ExecuteCommandLists, pp_ecl);
         signaled(h.fence);
@@ -8124,6 +8123,19 @@ fn waited_part_indices(parts: &[(usize, bool)], shift: usize) -> Vec<usize> {
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock);
+            let compute = compute_queue::on().then(|| {
+                let mut kept = 0u8;
+                if own.is_some() {
+                    kept |= compute_queue::KEPT_STEPS;
+                }
+                if card.is_some() || take.is_some() {
+                    kept |= compute_queue::KEPT_CARD;
+                }
+                if !preludes.is_empty() || !prelude_batch_work.is_empty() {
+                    kept |= compute_queue::KEPT_UPLOADS;
+                }
+                compute_queue::Ask::new(compute_queue::current_title_kind(), kept, runs)
+            });
             let handoff = Handoff {
                 number: this_submission,
                 fence: *submitted,
@@ -8137,6 +8149,7 @@ fn waited_part_indices(parts: &[(usize, bool)], shift: usize) -> Vec<usize> {
                 preludes,
                 prelude_batch_work,
                 present: None,
+                compute,
             };
             let sent = Sent {
                 number: this_submission,
@@ -8189,16 +8202,24 @@ fn waited_part_indices(parts: &[(usize, bool)], shift: usize) -> Vec<usize> {
                 lists.push(Some(behind));
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
+            let compute_ask = compute_queue::on().then(|| {
+                let mut kept = 0u8;
+                if own.is_some() {
+                    kept |= compute_queue::KEPT_STEPS;
+                }
+                if card.is_some() {
+                    kept |= compute_queue::KEPT_CARD;
+                }
+                if prelude_batch.is_some() {
+                    kept |= compute_queue::KEPT_UPLOADS;
+                }
+                compute_queue::Ask::new(compute_queue::current_title_kind(), kept, runs)
+            });
             let cuts: Vec<usize> = waited_parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             let pp_ecl = crate::prep_parts::start();
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
-                let mut from = 0;
-                for to in cuts.into_iter().chain([lists.len()]) {
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
-                    from = to;
-                }
-                self.queue.Signal(&self.fence, *submitted)
+                compute_queue::send(&self.queue, &self.fence, *submitted, &lists, &cuts, compute_ask.as_ref())
             };
             crate::prep_parts::stop(crate::prep_parts::Part::ExecuteCommandLists, pp_ecl);
             signaled(*submitted);
@@ -8259,6 +8280,7 @@ fn waited_part_indices(parts: &[(usize, bool)], shift: usize) -> Vec<usize> {
             let started = std::time::Instant::now();
             let pp_ecl = crate::prep_parts::start();
             // SAFETY: closed lists; the fence and event are ours.
+            compute_queue::mark_dirty(&self.queue);
             unsafe {
                 self.queue.ExecuteCommandLists(group);
                 self.card_sent();

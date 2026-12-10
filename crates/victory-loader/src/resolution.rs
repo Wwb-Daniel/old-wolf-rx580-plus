@@ -69,13 +69,13 @@ pub fn asked_render_scale() -> Option<f32> {
     let spec = std::env::var("VICTORY_RENDER_SCALE").ok()?;
     let scale = parse_render_scale(&spec);
     if scale.is_none() {
-        eprintln!("VIctory: VICTORY_RENDER_SCALE={spec}: expected 0.5 to 1.0");
+        eprintln!("VIctory: VICTORY_RENDER_SCALE={spec}: expected 0.33 to 1.0");
     }
     scale
 }
 
 pub fn parse_render_scale(spec: &str) -> Option<f32> {
-    spec.trim().parse::<f32>().ok().filter(|s| (0.5..=1.0).contains(s))
+    spec.trim().parse::<f32>().ok().filter(|s| (0.33..=1.0).contains(s))
 }
 
 /// `VICTORY_FFX_SCALE=<s>`, 0.5 to 1.0: FidelityFX's render scale (Series

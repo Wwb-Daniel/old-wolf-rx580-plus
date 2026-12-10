@@ -296,10 +296,12 @@ void mean() {
     for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
-    // (`jump` > 0: a change of more than that factor either way is
-    // followed at once, as a new room is.)
+    // (`jump` > 0: an upward jump of more than that factor is followed at once,
+    // e.g. stepping out into sunlight; downward drops settle smoothly via
+    // `follow` so tilting the camera straight down over the character onto dark
+    // ground never wipes out the ambient estimate and blacks out the scene.)
     float a = max(dot(now, LUMA), 1e-5), b = max(dot(was.rgb, LUMA), 1e-5);
-    bool jumped = jump > 0.0 && max(a / b, b / a) > jump;
+    bool jumped = jump > 0.0 && (a / b) > jump;
     // Its fourth part: seconds since the light around last jumped (from
     // 0.001; 0: nothing kept yet).
     float age = was.a > 0.0 && !jumped ? was.a + dt : 0.001;
@@ -414,7 +416,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
             float over = dot(v, n) - 0.004 * c.z - 0.005;
             sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
         }
-        open = saturate(1.0 - strength * 2.0 * sum / N);
+        open = clamp(1.0 - strength * 2.0 * sum / N, 0.25, 1.0);
     }
     float3 found;
     if (constant > 0.0) {
@@ -450,7 +452,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
         float3 mean = max(cells[CELLS].rgb, 0.0);
         float3 tint = mean / max(dot(mean, LUMA), 1e-4);
         tint = dot(mean, LUMA) > 1e-5 ? clamp(tint, 0.6, 1.6) : float3(1.0, 0.98, 0.94);
-        found = max(found, tint * least * open);
+        found = max(found, tint * least * max(open, 0.35));
     }
     float3 was = unpack(light[p]);
     // Filter magenta garbage probes left by uninitialized/corrupted memory on AMD.
@@ -462,7 +464,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // title's leftover counts for no more than the estimate, then up to
     // `most` times it again: its history holds the place before.
     float bound = fresh > 0.0 ? lerp(1.0, most, saturate(cells[CELLS].a / fresh)) : most;
-    float top = max(dot(found, LUMA) * bound, 1e-6);
+    float top = max(max(dot(found, LUMA), least) * bound, 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
     float3 written = max(was, found);

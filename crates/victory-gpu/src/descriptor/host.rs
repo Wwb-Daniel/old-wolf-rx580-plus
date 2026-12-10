@@ -3521,13 +3521,15 @@ impl HostHeap {
             }
             let views = views.as_mut()?;
             if frame_cache {
+                let cur_frame = crate::frame::current();
                 let cur_epoch = view_cache_epoch();
-                if !views.frame_cached || views.cache_epoch != cur_epoch {
+                if !views.frame_cached || views.frame != cur_frame || views.cache_epoch != cur_epoch {
                     if let Some(b) = batch.as_deref_mut() {
                         b.flush();
                     }
                     views.made.clear();
                     views.made_fast.clear();
+                    views.frame = cur_frame;
                     views.cache_epoch = cur_epoch;
                     views.frame_cached = true;
                 }
@@ -7737,6 +7739,7 @@ fn listed_key(words: [u32; 3]) -> u64 {
 
 struct ListViews {
     recording: u64,
+    frame: u64,
     cache_epoch: u64,
     frame_cached: bool,
     #[allow(dead_code)] // Owns the descriptor heap backing `start`.
@@ -7767,6 +7770,7 @@ impl ListViews {
             LIST_VIEW_SLOTS.with(|range| range.set((start, start + Self::SLOTS as usize * step)));
             Some(ListViews {
                 recording: 0,
+                frame: u64::MAX,
                 cache_epoch: 0,
                 frame_cached: false,
                 heap,

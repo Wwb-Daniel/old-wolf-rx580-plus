@@ -177,7 +177,11 @@ pub extern "system" fn XMemVirtualAlloc(
         }
         protect = PAGE_NOACCESS;
     }
+    let on_demand = crate::wcdemand::on_demand(base.is_null(), kind, flags, asked);
     let mut kind = kind & !(PAGES_2M | PAGES_64K_BIT);
+    if on_demand {
+        kind &= !MEM_COMMIT;
+    }
     if placeholder {
         kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
     }
@@ -260,7 +264,9 @@ pub extern "system" fn XMemVirtualAlloc(
             "XMemVirtualAlloc"
         );
     }
-    if !at.is_null() && !placeholder {
+    if on_demand && !at.is_null() {
+        crate::wcdemand::reserved(at as usize, size, protect);
+    } else if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
     if !at.is_null() && unwatched {
@@ -281,7 +287,7 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && constrained && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0 {
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
-    note_protection(asked, kind, flags, at as usize, size);
+    note_protection(asked, if on_demand { kind | MEM_COMMIT } else { kind }, flags, at as usize, size);
     at
 }
 
